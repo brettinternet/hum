@@ -60,7 +60,7 @@ func ParseEnvironmentFile(path string, data []byte) ([]EnvironmentAssignment, er
 	}
 
 	lines := bytes.Split(data, []byte{'\n'})
-	if len(lines) != 0 && len(lines[len(lines)-1]) == 0 {
+	if len(lines[len(lines)-1]) == 0 {
 		lines = lines[:len(lines)-1]
 	}
 	seen := map[string]struct{}{}
