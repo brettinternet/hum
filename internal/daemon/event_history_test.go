@@ -585,3 +585,154 @@ func TestEventHistoryConcurrentScopesBoundsAndWriteFailure(t *testing.T) {
 		t.Fatalf("failed write leaked into page=%#v err=%v", page, readErr)
 	}
 }
+
+func TestEventHistoryRejectsSymlinkAndLoosePermissions(t *testing.T) {
+	t.Parallel()
+
+	seed := func(t *testing.T) (string, *EventHistory) {
+		t.Helper()
+		dir := t.TempDir()
+		h := NewEventHistory(dir, protocol.ScopeProject, "/project")
+		if _, err := h.Append(protocol.HistoryEvent{Name: "api", Kind: protocol.EventLifecycle, Event: "launch"}); err != nil {
+			t.Fatal(err)
+		}
+		return dir, h
+	}
+
+	t.Run("symlink event file", func(t *testing.T) {
+		t.Parallel()
+		dir, h := seed(t)
+		target := filepath.Join(dir, "real.ndjson")
+		if err := os.Rename(h.EventPath(), target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, h.EventPath()); err != nil {
+			t.Fatal(err)
+		}
+		loaded := NewEventHistory(dir, protocol.ScopeProject, "/project")
+		if _, err := loaded.Read(nil, time.Time{}, nil, false, nil, 10, nil, 0); !errors.Is(err, ErrHistoryUnavailable) {
+			t.Fatalf("symlink event Read err = %v, want ErrHistoryUnavailable", err)
+		}
+		if _, err := loaded.Append(protocol.HistoryEvent{Name: "api", Kind: protocol.EventLifecycle, Event: "ready"}); !errors.Is(err, ErrHistoryUnavailable) {
+			t.Fatalf("symlink event Append err = %v, want ErrHistoryUnavailable", err)
+		}
+	})
+
+	t.Run("symlink cursor file", func(t *testing.T) {
+		t.Parallel()
+		dir, h := seed(t)
+		target := filepath.Join(dir, "real.cursor")
+		if err := os.Rename(h.CursorPath(), target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, h.CursorPath()); err != nil {
+			t.Fatal(err)
+		}
+		loaded := NewEventHistory(dir, protocol.ScopeProject, "/project")
+		if _, err := loaded.Read(nil, time.Time{}, nil, false, nil, 10, nil, 0); !errors.Is(err, ErrHistoryUnavailable) {
+			t.Fatalf("symlink cursor Read err = %v, want ErrHistoryUnavailable", err)
+		}
+	})
+
+	t.Run("non-0600 event file", func(t *testing.T) {
+		t.Parallel()
+		dir, h := seed(t)
+		if err := os.Chmod(h.EventPath(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loaded := NewEventHistory(dir, protocol.ScopeProject, "/project")
+		if _, err := loaded.Read(nil, time.Time{}, nil, false, nil, 10, nil, 0); !errors.Is(err, ErrHistoryUnavailable) {
+			t.Fatalf("0644 event Read err = %v, want ErrHistoryUnavailable", err)
+		}
+	})
+
+	t.Run("non-0600 cursor file", func(t *testing.T) {
+		t.Parallel()
+		dir, h := seed(t)
+		if err := os.Chmod(h.CursorPath(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loaded := NewEventHistory(dir, protocol.ScopeProject, "/project")
+		if _, err := loaded.Read(nil, time.Time{}, nil, false, nil, 10, nil, 0); !errors.Is(err, ErrHistoryUnavailable) {
+			t.Fatalf("0644 cursor Read err = %v, want ErrHistoryUnavailable", err)
+		}
+	})
+
+	t.Run("append tightens existing loose event file", func(t *testing.T) {
+		t.Parallel()
+		_, h := seed(t)
+		if err := os.Chmod(h.EventPath(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Append(protocol.HistoryEvent{Name: "api", Kind: protocol.EventLifecycle, Event: "ready"}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(h.EventPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("event file mode after append = %04o, want 0600", info.Mode().Perm())
+		}
+	})
+}
+
+func TestEventHistoryDiagnosticReentryDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	seed := NewEventHistory(dir, protocol.ScopeProject, "/project")
+	if _, err := seed.Append(protocol.HistoryEvent{Name: "api", Kind: protocol.EventLifecycle, Event: "launch"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seed.EventPath(), []byte("not-json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered := NewEventHistory(dir, protocol.ScopeProject, "/project")
+	var diagCalls int
+	var reenteredPath string
+	var reenteredPage HistoryPage
+	var reenteredErr error
+	recovered.SetDiagnostic(func(error) {
+		diagCalls++
+		reenteredPath = recovered.EventPath()
+		reenteredPage, reenteredErr = recovered.Read(nil, time.Time{}, nil, false, nil, 10, nil, 0)
+		_, _ = recovered.HighWater()
+	})
+
+	page, err := recovered.Read(nil, time.Time{}, nil, false, nil, 10, nil, 0)
+	if err != nil || len(page.Events) != 0 {
+		t.Fatalf("initial Read = %#v, err=%v", page, err)
+	}
+	if diagCalls != 1 || reenteredPath != recovered.EventPath() || reenteredErr != nil || len(reenteredPage.Events) != 0 {
+		t.Fatalf("diagnostic re-entry calls=%d path=%q page=%#v err=%v", diagCalls, reenteredPath, reenteredPage, reenteredErr)
+	}
+}
+
+func TestEventHistoryTrimLockedBoundsCapacity(t *testing.T) {
+	t.Parallel()
+	history := NewEventHistory(t.TempDir(), protocol.ScopeProject, "/project")
+	total := 2*maxHistoryEvents + 250
+	for i := 1; i <= total; i++ {
+		history.appendEventLocked(protocol.HistoryEvent{
+			Cursor: protocol.Cursor(i),
+			Kind:   protocol.EventLifecycle,
+			Name:   "api",
+			Event:  "ready",
+		}, 64)
+		history.trimLocked()
+		if cap(history.events) > 2*maxHistoryEvents {
+			t.Fatalf("after append %d: cap(events)=%d exceeds %d", i, cap(history.events), 2*maxHistoryEvents)
+		}
+		if cap(history.eventSizes) > 2*maxHistoryEvents {
+			t.Fatalf("after append %d: cap(eventSizes)=%d exceeds %d", i, cap(history.eventSizes), 2*maxHistoryEvents)
+		}
+	}
+	if len(history.events) != maxHistoryEvents {
+		t.Fatalf("len(events)=%d, want %d", len(history.events), maxHistoryEvents)
+	}
+	wantFirst := protocol.Cursor(total - maxHistoryEvents + 1)
+	if history.events[0].Cursor != wantFirst || history.events[len(history.events)-1].Cursor != protocol.Cursor(total) {
+		t.Fatalf("retained cursor window = [%d..%d], want [%d..%d]", history.events[0].Cursor, history.events[len(history.events)-1].Cursor, wantFirst, total)
+	}
+}

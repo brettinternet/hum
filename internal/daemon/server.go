@@ -56,9 +56,12 @@ type Server struct {
 	projectsMu sync.Mutex
 	projects   map[string]struct{}
 
-	eventOpsMu sync.Mutex
-	eventOps   map[string]eventOperation
-	eventQueue chan queuedHistoryEvent
+	eventOpsMu       sync.Mutex
+	eventOps         map[string]eventOperation
+	eventQueueMu     sync.RWMutex
+	eventQueueClosed bool
+	eventQueue       chan queuedHistoryEvent
+	eventWriterDone  chan struct{}
 
 	// One EventHistory per scope keeps cursor reservations and the compaction
 	// state in memory for the daemon's lifetime.
@@ -173,6 +176,7 @@ func NewServer(cfg Config) (*Server, error) {
 		eventOps:              make(map[string]eventOperation),
 		histories:             make(map[string]*EventHistory),
 		eventQueue:            make(chan queuedHistoryEvent, 1024),
+		eventWriterDone:       make(chan struct{}),
 		serveDone:             make(chan struct{}),
 		ready:                 make(chan struct{}),
 		shutdownDone:          make(chan struct{}),
@@ -483,7 +487,7 @@ func (s *Server) shutdown(force bool) error {
 	// Wait for any Start/Restart admitted before shutdownStarted to finish
 	// post-supervisor bookkeeping before flushing history and tearing down.
 	s.waitLaunchesDrained()
-	s.flushHistoryEvents()
+	s.stopHistoryWriter()
 	s.closeHistoryWriters()
 	// Follow handlers must flush the supervisor shutdown error before the
 	// daemon exits and tears down their connections. Closing s.closing starts
@@ -849,28 +853,104 @@ type queuedHistoryEvent struct {
 }
 
 func (s *Server) writeHistoryEvents() {
+	defer func() {
+		if s.eventWriterDone != nil {
+			close(s.eventWriterDone)
+		}
+	}()
+	var batch []queuedHistoryEvent
 	for item := range s.eventQueue {
+		batch = append(batch[:0], item)
+	drain:
+		for {
+			select {
+			case next, ok := <-s.eventQueue:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, next)
+			default:
+				break drain
+			}
+		}
+		s.flushQueuedHistoryBatch(batch)
+	}
+}
+
+func (s *Server) flushQueuedHistoryBatch(batch []queuedHistoryEvent) {
+	var current *EventHistory
+	var pending []protocol.HistoryEvent
+	flushPending := func() {
+		if current == nil || len(pending) == 0 {
+			return
+		}
+		if _, err := current.AppendBatch(pending); err != nil && s.log != nil {
+			s.log.Printf("event history write failed: %v\n", err)
+		}
+		current = nil
+		pending = pending[:0]
+	}
+	for _, item := range batch {
 		if item.barrier != nil {
+			flushPending()
 			close(item.barrier)
 			continue
 		}
 		history, err := s.history(item.scope, item.root, item.cwd)
-		if err == nil {
-			_, err = history.Append(item.event)
+		if err != nil {
+			flushPending()
+			if s.log != nil {
+				s.log.Printf("event history write failed: %v\n", err)
+			}
+			continue
 		}
-		if err != nil && s.log != nil {
-			s.log.Printf("event history write failed: %v\n", err)
+		if current != nil && history != current {
+			flushPending()
 		}
+		current = history
+		pending = append(pending, item.event)
+	}
+	flushPending()
+}
+
+func (s *Server) stopHistoryWriter() {
+	s.eventQueueMu.Lock()
+	if !s.eventQueueClosed {
+		s.eventQueueClosed = true
+		if s.eventQueue != nil {
+			close(s.eventQueue)
+		}
+	}
+	done := s.eventWriterDone
+	s.eventQueueMu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
 func (s *Server) queueHistoryEvent(scope, root, cwd string, event protocol.HistoryEvent) {
+	s.eventQueueMu.RLock()
+	if s.eventQueueClosed || s.eventQueue == nil {
+		s.eventQueueMu.RUnlock()
+		return
+	}
 	s.eventQueue <- queuedHistoryEvent{scope: scope, root: root, cwd: cwd, event: event}
+	s.eventQueueMu.RUnlock()
 }
 
 func (s *Server) flushHistoryEvents() {
 	barrier := make(chan struct{})
+	s.eventQueueMu.RLock()
+	if s.eventQueueClosed || s.eventQueue == nil {
+		done := s.eventWriterDone
+		s.eventQueueMu.RUnlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
 	s.eventQueue <- queuedHistoryEvent{barrier: barrier}
+	s.eventQueueMu.RUnlock()
 	<-barrier
 }
 
