@@ -645,19 +645,20 @@ func TestUncoloredOutputUnchanged(t *testing.T) {
 		LaunchCursor: 3, NextCursor: 4, State: app.StateRunning,
 		Readiness: &app.Readiness{State: app.ReadinessReady, Cursor: outputCursorPointer(5)},
 	}
+	now := process.Start.Add(3*time.Hour + 20*time.Minute)
 	var list bytes.Buffer
-	if err := renderListHuman(&list, []app.Process{process}, false, false); err != nil {
+	if err := renderListHumanAt(&list, []app.Process{process}, false, false, now); err != nil {
 		t.Fatal(err)
 	}
-	wantList := "NAME  STATE    PID\napi   running  42\n"
+	wantList := "NAME  STATE    PID  UPTIME\napi   running  42   3h20m\n"
 	if list.String() != wantList {
 		t.Fatalf("compact uncolored list = %q, want %q", list.String(), wantList)
 	}
 	list.Reset()
-	if err := renderListHuman(&list, []app.Process{process}, false, true); err != nil {
+	if err := renderListHumanAt(&list, []app.Process{process}, false, true, now); err != nil {
 		t.Fatal(err)
 	}
-	wantList = "NAME  STATE    PID     SOURCE           ARGV\napi   running  PID 42  source=manifest  argv=echo 'hello world'  readiness=ready  ready_cursor=5\n"
+	wantList = "NAME  STATE    PID     UPTIME  SOURCE           ARGV\napi   running  PID 42  3h20m   source=manifest  argv=echo 'hello world'  readiness=ready  ready_cursor=5\n"
 	if list.String() != wantList {
 		t.Fatalf("full uncolored list = %q, want %q", list.String(), wantList)
 	}
@@ -737,6 +738,110 @@ func TestUncoloredOutputUnchanged(t *testing.T) {
 		if err := json.Unmarshal([]byte(output), &value); err != nil {
 			t.Fatalf("JSON golden is invalid: %v (%q)", err, output)
 		}
+	}
+}
+
+func TestRenderListUptime(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		duration time.Duration
+		want     string
+	}{
+		{name: "negative skew clamped", duration: -5 * time.Second, want: "0s"},
+		{name: "zero", duration: 0, want: "0s"},
+		{name: "sub-second", duration: 900 * time.Millisecond, want: "0s"},
+		{name: "seconds", duration: 42 * time.Second, want: "42s"},
+		{name: "fifty nine seconds", duration: 59 * time.Second, want: "59s"},
+		{name: "exact minute", duration: time.Minute, want: "1m"},
+		{name: "minutes truncated", duration: 14*time.Minute + 49*time.Second, want: "14m"},
+		{name: "exact hour", duration: time.Hour, want: "1h"},
+		{name: "hours and minutes", duration: 3*time.Hour + 20*time.Minute + 45*time.Second, want: "3h20m"},
+		{name: "exact day", duration: 24 * time.Hour, want: "1d"},
+		{name: "days and hours", duration: (2*24+5)*time.Hour + 30*time.Minute, want: "2d5h"},
+	} {
+		t.Run("format/"+test.name, func(t *testing.T) {
+			if got := formatCompactUptime(test.duration); got != test.want {
+				t.Fatalf("formatCompactUptime(%v) = %q, want %q", test.duration, got, test.want)
+			}
+		})
+	}
+
+	now := time.Date(2026, time.January, 10, 12, 0, 0, 0, time.UTC)
+	processes := []app.Process{
+		{Name: "api", Source: "manifest", Root: "/project", State: app.StateRunning, PID: 101, Start: now.Add(-42 * time.Second), Argv: []string{"api"}},
+		{Name: "desc", Source: "manifest", Root: "/project", State: app.StateDescendants, PID: 0, Start: now.Add(-(3*time.Hour + 20*time.Minute)), Argv: []string{"desc"}},
+		{Name: "skew", Source: "ad_hoc", Root: "/project", State: app.StateRunning, PID: 102, Start: now.Add(5 * time.Second), Argv: []string{"skew"}},
+		{Name: "nostart", Source: "ad_hoc", Root: "/project", State: app.StateRunning, PID: 103, Argv: []string{"nostart"}},
+		{Name: "stopped", Source: "manifest", Root: "/project", State: app.StateStopped, Start: now.Add(-14 * time.Minute), Argv: []string{"stopped"}},
+		{Name: "exited", Source: "manifest", Root: "/project", State: app.StateExited, ExitCode: 2, Start: now.Add(-2 * time.Hour), Argv: []string{"exited"}},
+		{Name: "unresolved", Source: "manifest", Root: "/project", State: app.StateUnresolved, Start: now.Add(-time.Hour), Argv: []string{"unresolved"}},
+		{Name: "declared", Source: "manifest", Root: "/project", State: app.StateStopped, Argv: []string{"declared"}},
+	}
+
+	var compact bytes.Buffer
+	if err := renderListHumanAt(&compact, processes, false, false, now); err != nil {
+		t.Fatal(err)
+	}
+	wantCompact := "" +
+		"NAME        STATE        PID  UPTIME\n" +
+		"api         running      101  42s\n" +
+		"desc        descendants       3h20m\n" +
+		"skew        running      102  0s\n" +
+		"nostart     running      103  \n" +
+		"stopped     stopped           \n" +
+		"exited      exited 2          \n" +
+		"unresolved  unresolved        \n" +
+		"declared    stopped           \n"
+	if compact.String() != wantCompact {
+		t.Fatalf("compact list =\n%q\nwant:\n%q", compact.String(), wantCompact)
+	}
+
+	var colored bytes.Buffer
+	if err := renderListHumanWithPolicyAt(&colored, processes, false, false, colorPolicy{enabled: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(colored.String(), ansiBoldString("UPTIME")) {
+		t.Fatalf("colored list missing bold UPTIME header: %q", colored.String())
+	}
+	if got := stripRenderANSI(colored.String()); got != wantCompact {
+		t.Fatalf("colored list stripped =\n%q\nwant:\n%q", got, wantCompact)
+	}
+
+	var full bytes.Buffer
+	if err := renderListHumanAt(&full, []app.Process{processes[0], processes[1], processes[4]}, false, true, now); err != nil {
+		t.Fatal(err)
+	}
+	wantFull := "" +
+		"NAME     STATE        PID      UPTIME  SOURCE           ARGV\n" +
+		"api      running      PID 101  42s     source=manifest  argv=api  readiness=running_unverified\n" +
+		"desc     descendants           3h20m   source=manifest  argv=desc\n" +
+		"stopped  stopped                       source=manifest  argv=stopped\n"
+	if full.String() != wantFull {
+		t.Fatalf("full list =\n%q\nwant:\n%q", full.String(), wantFull)
+	}
+
+	allProcesses := []app.Process{
+		{Name: "proxy", Scope: app.ScopeGlobal, State: app.StateRunning, PID: 10, Start: now.Add(-14 * time.Minute)},
+		{Name: "api", Scope: app.ScopeProject, Root: "/work/a", State: app.StateRunning, PID: 20, Start: now.Add(-(2*24 + 5) * time.Hour)},
+		{Name: "idle", Scope: app.ScopeProject, Root: "/work/a", State: app.StateStopped, Start: now.Add(-time.Hour)},
+	}
+	var all bytes.Buffer
+	if err := renderListHumanAt(&all, allProcesses, true, false, now); err != nil {
+		t.Fatal(err)
+	}
+	wantAll := "" +
+		"Global: (hum --global)\n" +
+		"NAME   STATE    PID  UPTIME\n" +
+		"proxy  running  10   14m\n" +
+		"\n" +
+		"Project: /work/a (hum --project /work/a)\n" +
+		"NAME  STATE    PID  UPTIME\n" +
+		"api   running  20   2d5h\n" +
+		"idle  stopped       \n"
+	if all.String() != wantAll {
+		t.Fatalf("all list =\n%q\nwant:\n%q", all.String(), wantAll)
 	}
 }
 

@@ -159,7 +159,7 @@ Human-readable output is the default.
 | Command | Default columns | Extra detail |
 | --- | --- | --- |
 | `status` | `NAME`, `STATE`, `PID`, `READINESS`, `RESTART`, `FOLLOWERS`; includes unlaunched declarations | `status NAME`: full single-process detail, readiness configuration, diagnostics, and an automatic TCP listener snapshot for running processes |
-| `list` | `NAME`, `STATE`, `PID` | `--full`: source, argv, readiness, followers (when followed), TTY, exit signal, restart details |
+| `list` | `NAME`, `STATE`, `PID`, `UPTIME` | `--full`: source, argv, readiness, followers (when followed), TTY, exit signal, restart details |
 | `up` summary | `NAME`, `RESULT`, `STATE`, `PID` in lexical order | `--full`: readiness matcher or exec method/argv/interval |
 | `doctor` | ordered `PASS`/`WARN`/`FAIL`/`INFO` rows and summary counts | — |
 
