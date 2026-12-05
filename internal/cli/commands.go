@@ -3011,6 +3011,7 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 			request.Ready = readinessConfig(definition)
 			request.TTY = definition.TTY
 			request.Restart = protocolRestartPolicy(definition)
+			request.StopGrace = definition.StopGrace
 		}
 
 		launchedAt := time.Now()
