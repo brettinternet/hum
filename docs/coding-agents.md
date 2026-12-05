@@ -86,7 +86,7 @@ remote absolute `project_root` such as `/srv/app`.
 | `up` | `hum up` | start declarations in `after` order and wait until ready |
 | `start` | `hum start` | start named processes without their prerequisites |
 | `status` | `hum status` | check one process; running status automatically includes TCP listeners |
-| `list` | `hum list` | list processes; `all: true` covers every scope; `port: 3000` finds Hum listeners machine-wide |
+| `list` | `hum list` | list processes; `all: true` covers every scope and reports `missing_roots` for deleted project directories; `port: 3000` finds Hum listeners machine-wide |
 | `logs` | `hum logs` | read bounded output |
 | `wait` | `hum wait` | wait for a log match or exit |
 | `events` | `hum events` | read recent starts, exits, and failures |

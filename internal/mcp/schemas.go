@@ -243,9 +243,10 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		"diagnostic": strType,
 	}, "name", "scope", "project_root", "state", "diagnostic")
 	portLookupOutput := outputObjectSchema(map[string]any{
-		"processes":  map[string]any{"type": "array", "items": portLookupProcess},
-		"incomplete": map[string]any{"type": "array", "items": incompletePortInspection},
-		"warnings":   startupWarningsRefSchema,
+		"processes":     map[string]any{"type": "array", "items": portLookupProcess},
+		"incomplete":    map[string]any{"type": "array", "items": incompletePortInspection},
+		"missing_roots": strArrayType,
+		"warnings":      startupWarningsRefSchema,
 	}, "processes")
 	portLookupOutput["$defs"] = map[string]any{"warning": startupWarning}
 	upSchema := objectSchema(waitProps, "project_root")

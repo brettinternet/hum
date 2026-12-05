@@ -1581,3 +1581,144 @@ func TestLogsSince(t *testing.T) {
 		t.Fatalf("invalid since created daemon socket: %v", err)
 	}
 }
+
+func TestListAllMissingRoots(t *testing.T) {
+	runtimeDir := hum006ListLogsTempDir(t, "missing-roots-runtime")
+	hum006ListLogsStartDaemon(t, runtimeDir, 1<<16)
+
+	aliveProject := hum006ListLogsProject(t, "alive")
+	deletedB := hum006ListLogsProject(t, "deleted-b")
+	deletedA := hum006ListLogsProject(t, "deleted-a")
+
+	canonicalAlive, err := filepath.EvalSymlinks(aliveProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalDeletedA, err := filepath.EvalSymlinks(deletedA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalDeletedB, err := filepath.EvalSymlinks(deletedB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start processes in all three projects (two in deletedA to verify deduplication) plus a global process.
+	for _, spec := range []struct {
+		dir  string
+		args []string
+	}{
+		{dir: aliveProject, args: []string{"run", "alive-svc", "--detach", "--", "/bin/sh", "-c", "sleep 30"}},
+		{dir: deletedA, args: []string{"run", "gone-a1", "--detach", "--", "/bin/sh", "-c", "sleep 30"}},
+		{dir: deletedA, args: []string{"run", "gone-a2", "--detach", "--", "/bin/sh", "-c", "true"}},
+		{dir: deletedB, args: []string{"run", "gone-b1", "--detach", "--", "/bin/sh", "-c", "sleep 30"}},
+		{dir: aliveProject, args: []string{"--global", "run", "global-svc", "--detach", "--", "/bin/sh", "-c", "sleep 30"}},
+	} {
+		if stdout, stderr, err := hum006ListLogsRunAt(t, spec.dir, context.Background(), spec.args...); err != nil {
+			t.Fatalf("start %v: %v (stdout=%q stderr=%q)", spec.args, err, stdout, stderr)
+		}
+	}
+
+	// Before deletion, list --all --json omits missing_roots and human output omits [missing].
+	beforeJSON, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "list", "--all", "--json")
+	if err != nil {
+		t.Fatalf("list --all --json before delete: %v (stderr=%q)", err, stderr)
+	}
+	var beforePayload map[string]any
+	if err := json.Unmarshal([]byte(beforeJSON), &beforePayload); err != nil {
+		t.Fatalf("decode beforeJSON: %v (%q)", err, beforeJSON)
+	}
+	if _, exists := beforePayload["missing_roots"]; exists {
+		t.Fatalf("before delete: expected missing_roots to be omitted, got %s", beforeJSON)
+	}
+	beforeHuman, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "list", "--all")
+	if err != nil {
+		t.Fatalf("list --all before delete: %v (stderr=%q)", err, stderr)
+	}
+	if strings.Contains(beforeHuman, "[missing]") {
+		t.Fatalf("before delete: human output unexpectedly contains [missing]:\n%s", beforeHuman)
+	}
+
+	// Delete both project directories while their processes remain running/retained.
+	if err := os.RemoveAll(deletedA); err != nil {
+		t.Fatalf("remove %s: %v", deletedA, err)
+	}
+	if err := os.RemoveAll(deletedB); err != nil {
+		t.Fatalf("remove %s: %v", deletedB, err)
+	}
+
+	wantMissing := []string{canonicalDeletedA, canonicalDeletedB}
+	if wantMissing[0] > wantMissing[1] {
+		wantMissing[0], wantMissing[1] = wantMissing[1], wantMissing[0]
+	}
+
+	// Human list --all marks missing roots inline while preserving the --project selector.
+	afterHuman, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "list", "--all")
+	if err != nil {
+		t.Fatalf("list --all after delete: %v (stderr=%q)", err, stderr)
+	}
+	for _, root := range wantMissing {
+		wantHeader := fmt.Sprintf("Project: %s [missing] (hum --project %s)", root, shellEscape(root))
+		if !strings.Contains(afterHuman, wantHeader) {
+			t.Fatalf("human output missing expected header %q:\n%s", wantHeader, afterHuman)
+		}
+	}
+	aliveHeader := fmt.Sprintf("Project: %s (hum --project %s)", canonicalAlive, shellEscape(canonicalAlive))
+	if !strings.Contains(afterHuman, aliveHeader) {
+		t.Fatalf("human output missing alive header %q:\n%s", aliveHeader, afterHuman)
+	}
+	if strings.Contains(afterHuman, fmt.Sprintf("Project: %s [missing]", canonicalAlive)) {
+		t.Fatalf("alive root falsely marked [missing]:\n%s", afterHuman)
+	}
+	if strings.Contains(afterHuman, "Global: [missing]") {
+		t.Fatalf("global scope falsely marked [missing]:\n%s", afterHuman)
+	}
+
+	// Styled colorPolicy wraps [missing] with ANSI red.
+	var styled bytes.Buffer
+	if err := renderListHumanWithOptions(&styled, []app.Process{
+		{Name: "gone-a1", Scope: app.ScopeProject, Root: canonicalDeletedA, State: app.StateRunning, PID: 123},
+	}, true, false, colorPolicy{enabled: true}, time.Now(), []string{canonicalDeletedA}); err != nil {
+		t.Fatal(err)
+	}
+	wantStyled := fmt.Sprintf("Project: %s %s[missing]%s (hum --project %s)", canonicalDeletedA, ansiRed, ansiReset, shellEscape(canonicalDeletedA))
+	if !strings.Contains(styled.String(), wantStyled) {
+		t.Fatalf("styled output = %q, want %q", styled.String(), wantStyled)
+	}
+
+	// JSON list --all includes sorted, deduplicated missing_roots.
+	afterJSON, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "list", "--all", "--json")
+	if err != nil {
+		t.Fatalf("list --all --json after delete: %v (stderr=%q)", err, stderr)
+	}
+	var afterPayload struct {
+		MissingRoots []string `json:"missing_roots"`
+	}
+	if err := json.Unmarshal([]byte(afterJSON), &afterPayload); err != nil {
+		t.Fatalf("decode afterJSON: %v (%q)", err, afterJSON)
+	}
+	if !reflect.DeepEqual(afterPayload.MissingRoots, wantMissing) {
+		t.Fatalf("missing_roots = %#v, want %#v", afterPayload.MissingRoots, wantMissing)
+	}
+
+	// Single-project list never emits missing_roots, even when targeting a deleted project root.
+	singleJSON, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "--project", canonicalDeletedA, "list", "--json")
+	if err != nil {
+		t.Fatalf("single-project list --json: %v (stderr=%q)", err, stderr)
+	}
+	var singlePayload map[string]any
+	if err := json.Unmarshal([]byte(singleJSON), &singlePayload); err != nil {
+		t.Fatalf("decode singleJSON: %v (%q)", err, singleJSON)
+	}
+	if _, exists := singlePayload["missing_roots"]; exists {
+		t.Fatalf("single-project list unexpectedly emitted missing_roots: %s", singleJSON)
+	}
+
+	// Cleanup commands against deleted project roots continue to work unchanged.
+	if stdout, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "--project", canonicalDeletedA, "down"); err != nil {
+		t.Fatalf("down on deleted root: %v (stdout=%q stderr=%q)", err, stdout, stderr)
+	}
+	if stdout, stderr, err := hum006ListLogsRunAt(t, aliveProject, context.Background(), "--project", canonicalDeletedB, "remove", "--all"); err != nil {
+		t.Fatalf("remove --all on deleted root: %v (stdout=%q stderr=%q)", err, stdout, stderr)
+	}
+}

@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1133,3 +1136,114 @@ var (
 	_ io.WriteCloser = (*gatedResponseWriter)(nil)
 	_ io.WriteCloser = (*shutdownWriter)(nil)
 )
+
+func TestListAllMissingRoots(t *testing.T) {
+	aliveRoot := t.TempDir()
+	missingB := filepath.Join(t.TempDir(), "wt-b")
+	missingA := filepath.Join(t.TempDir(), "wt-a")
+	if err := os.MkdirAll(missingA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(missingB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakeClient{
+		processes: map[string]protocol.Process{
+			"alive":   {Name: "alive", Scope: protocol.ScopeProject, Root: aliveRoot, Source: "ad_hoc", State: protocol.StateRunning, LaunchCursor: 1},
+			"gone-a1": {Name: "gone-a1", Scope: protocol.ScopeProject, Root: missingA, Source: "ad_hoc", State: protocol.StateRunning, LaunchCursor: 1},
+			"gone-a2": {Name: "gone-a2", Scope: protocol.ScopeProject, Root: missingA, Source: "ad_hoc", State: protocol.StateExited, LaunchCursor: 1},
+			"gone-b1": {Name: "gone-b1", Scope: protocol.ScopeProject, Root: missingB, Source: "ad_hoc", State: protocol.StateRunning, LaunchCursor: 1},
+			"global":  {Name: "global", Scope: protocol.ScopeGlobal, Root: "", Source: "ad_hoc", State: protocol.StateRunning, LaunchCursor: 1},
+		},
+	}
+	server := NewServer(Options{
+		Resolver: fakeResolver{resolution: Resolution{Root: aliveRoot, Scope: protocol.ScopeProject}},
+		ClientFactory: func(context.Context, bool) (Client, error) {
+			return client, nil
+		},
+	})
+
+	callList := func(fields map[string]any) callToolResult {
+		t.Helper()
+		params, err := json.Marshal(toolsCallParams(aliveRoot, "list", fields))
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, rpcErr := server.handleRequest(context.Background(), rpcRequest{JSONRPC: "2.0", ID: json.RawMessage(`"list"`), Method: "tools/call", Params: params})
+		if rpcErr != nil {
+			t.Fatalf("RPC error: %#v", rpcErr)
+		}
+		result, ok := value.(callToolResult)
+		if !ok || result.IsError {
+			t.Fatalf("list result = %#v", value)
+		}
+		return result
+	}
+
+	// Before deletion: all roots exist, so missing_roots is omitted.
+	before := callList(map[string]any{"all": true})
+	beforeEncoded, err := json.Marshal(before.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeObj map[string]any
+	if err := json.Unmarshal(beforeEncoded, &beforeObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := beforeObj["missing_roots"]; exists {
+		t.Fatalf("before delete: expected missing_roots omitted, got %s", beforeEncoded)
+	}
+
+	// Delete both worktree directories.
+	if err := os.RemoveAll(missingA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(missingB); err != nil {
+		t.Fatal(err)
+	}
+	wantMissing := []string{missingA, missingB}
+	if wantMissing[0] > wantMissing[1] {
+		wantMissing[0], wantMissing[1] = wantMissing[1], wantMissing[0]
+	}
+
+	// list {all: true} returns sorted, deduplicated missing_roots and validates against outputSchema.
+	after := callList(map[string]any{"all": true})
+	afterEncoded, err := json.Marshal(after.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterPayload struct {
+		Processes    []protocol.Process `json:"processes"`
+		MissingRoots []string           `json:"missing_roots"`
+	}
+	if err := json.Unmarshal(afterEncoded, &afterPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(afterPayload.MissingRoots, wantMissing) {
+		t.Fatalf("missing_roots = %#v, want %#v", afterPayload.MissingRoots, wantMissing)
+	}
+	for _, definition := range server.toolDefinitions() {
+		if definition.Name == "list" {
+			schema := outputJSONValue(t, definition.OutputSchema).(map[string]any)
+			content := outputJSONValue(t, after.StructuredContent)
+			if err := checkOutputSchema(schema, content, "list"); err != nil {
+				t.Fatalf("list outputSchema validation failed: %v; structuredContent=%s", err, afterEncoded)
+			}
+		}
+	}
+
+	// Single-project list (all omitted) never emits missing_roots.
+	single := callList(nil)
+	singleEncoded, err := json.Marshal(single.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var singleObj map[string]any
+	if err := json.Unmarshal(singleEncoded, &singleObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := singleObj["missing_roots"]; exists {
+		t.Fatalf("single-project list unexpectedly emitted missing_roots: %s", singleEncoded)
+	}
+}
