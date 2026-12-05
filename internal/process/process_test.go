@@ -1800,3 +1800,123 @@ func TestResolveExecutableUsesExactEnvironmentAndCwd(t *testing.T) {
 		t.Fatal("missing direct executable resolved")
 	}
 }
+
+func TestObserveGroupExitWaitsForLeaderReap(t *testing.T) {
+	originalProbe := probeProcessGroup
+	t.Cleanup(func() {
+		probeProcessGroup = originalProbe
+	})
+
+	var targetPGID atomic.Int64
+	var polls atomic.Int32
+	probeProcessGroup = func(pgid int) error {
+		if int64(pgid) == targetPGID.Load() {
+			polls.Add(1)
+		}
+		return originalProbe(pgid)
+	}
+
+	t.Run("clean exit", func(t *testing.T) {
+		polls.Store(0)
+		targetPGID.Store(0)
+
+		store := newStore(t)
+		child, err := Start(helperSpec(store, "signal-exit"))
+		if err != nil {
+			t.Fatalf("start child: %v", err)
+		}
+		targetPGID.Store(int64(child.PGID()))
+		defer func() {
+			_ = child.Signal(syscall.SIGKILL)
+		}()
+
+		time.Sleep(6 * processGroupPollInterval)
+		if got := polls.Load(); got != 0 {
+			t.Fatalf("group exit polled %d times while leader was running, want 0", got)
+		}
+
+		if err := child.Signal(syscall.SIGKILL); err != nil {
+			t.Fatalf("signal child: %v", err)
+		}
+		done := make(chan Result, 1)
+		go func() {
+			done <- child.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("clean exit did not complete promptly")
+		}
+		select {
+		case <-child.groupGone:
+		default:
+			t.Fatal("groupGone not closed after clean exit")
+		}
+		if got := polls.Load(); got > 1 {
+			t.Fatalf("clean exit polled group %d times, want <= 1", got)
+		}
+	})
+
+	t.Run("surviving descendant", func(t *testing.T) {
+		polls.Store(0)
+		targetPGID.Store(0)
+
+		store := newStore(t)
+		subscription := store.Subscribe(output.ReadOptions{})
+		child, err := Start(helperSpec(store, "group-orphan-parent"))
+		if err != nil {
+			t.Fatalf("start child: %v", err)
+		}
+		targetPGID.Store(int64(child.PGID()))
+		defer func() {
+			_ = child.Signal(syscall.SIGKILL)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+	waitReady:
+		for {
+			event, err := subscription.Next(ctx)
+			if err != nil {
+				t.Fatalf("wait for orphan readiness: %v", err)
+			}
+			for _, entry := range event.Read.Entries {
+				if entry.Stream == output.Stdout && strings.HasPrefix(entry.Text, "orphan-ready ") {
+					break waitReady
+				}
+			}
+		}
+
+		time.Sleep(5 * processGroupPollInterval)
+		if got := polls.Load(); got != 0 {
+			t.Fatalf("group exit polled %d times while leader was running, want 0", got)
+		}
+
+		if err := child.Signal(syscall.SIGTERM); err != nil {
+			t.Fatalf("signal leader: %v", err)
+		}
+		select {
+		case <-child.leaderDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader did not exit after SIGTERM")
+		}
+		select {
+		case <-child.groupGone:
+			t.Fatal("groupGone closed while descendant remained alive")
+		default:
+		}
+
+		if err := child.Signal(syscall.SIGKILL); err != nil {
+			t.Fatalf("kill descendant: %v", err)
+		}
+		select {
+		case <-child.groupGone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("groupGone did not close promptly after descendant exit")
+		}
+		_ = child.Wait()
+		if got := polls.Load(); got == 0 {
+			t.Fatal("expected at least one group exit probe after leader reap")
+		}
+	})
+}

@@ -23,12 +23,17 @@ import (
 )
 
 const (
-	processGroupPollInterval = 10 * time.Millisecond
-	captureDrainTimeout      = 100 * time.Millisecond
-	captureHardTimeout       = time.Second
-	defaultIdleFlush         = 100 * time.Millisecond
-	ttyWriteChunkBytes       = 1024
+	processGroupPollInterval    = 10 * time.Millisecond
+	processGroupMaxPollInterval = 200 * time.Millisecond
+	captureDrainTimeout         = 100 * time.Millisecond
+	captureHardTimeout          = time.Second
+	defaultIdleFlush            = 100 * time.Millisecond
+	ttyWriteChunkBytes          = 1024
 )
+
+var probeProcessGroup = func(pgid int) error {
+	return syscall.Kill(-pgid, 0)
+}
 
 // Spec describes one child process launch.
 //
@@ -852,6 +857,11 @@ func canonicalSignalName(signal syscall.Signal) string {
 }
 
 func (c *Child) observeGroupExit() {
+	select {
+	case <-c.leaderDone:
+	case <-c.groupGone:
+		return
+	}
 	waitForProcessGroupExit(c.pgid, c.groupGone)
 
 	c.mu.Lock()
@@ -1221,23 +1231,30 @@ func ResolveExecutable(name string, env []string, dir string) (string, error) {
 }
 
 func waitForProcessGroupExit(pgid int, done <-chan struct{}) {
-	ticker := time.NewTicker(processGroupPollInterval)
-	defer ticker.Stop()
+	select {
+	case <-done:
+		return
+	default:
+	}
+	if err := probeProcessGroup(pgid); errors.Is(err, syscall.ESRCH) {
+		return
+	}
+
+	interval := processGroupPollInterval
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-done:
 			return
-		default:
+		case <-timer.C:
 		}
-		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+		if err := probeProcessGroup(pgid); errors.Is(err, syscall.ESRCH) {
 			return
 		}
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-		}
+		interval = min(interval*2, processGroupMaxPollInterval)
+		timer.Reset(interval)
 	}
 }
 

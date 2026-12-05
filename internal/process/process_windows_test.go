@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -786,4 +787,115 @@ func TestWindowsProcessStartIdentityAndDone(t *testing.T) {
 	if child.StartIdentity() == "" || !errors.Is(child.Stop(), os.ErrProcessDone) {
 		t.Fatalf("completed child did not preserve terminal identity: identity=%q", child.StartIdentity())
 	}
+}
+
+func TestWindowsObserveJobExitWaitsForLeaderAndHandlesErrors(t *testing.T) {
+	originalQuery := queryJobProcessIDs
+	t.Cleanup(func() {
+		queryJobProcessIDs = originalQuery
+	})
+
+	t.Run("waits for leader and exits cleanly", func(t *testing.T) {
+		var polls atomic.Int32
+		queryJobProcessIDs = func(job windows.Handle) ([]uint32, error) {
+			polls.Add(1)
+			return originalQuery(job)
+		}
+
+		child, err := Start(windowsHelperSpec(windowsNewStore(t), "block"))
+		if err != nil {
+			t.Fatalf("start child: %v", err)
+		}
+		defer func() {
+			_ = child.Stop()
+		}()
+
+		time.Sleep(6 * processGroupPollInterval)
+		if got := polls.Load(); got != 0 {
+			t.Fatalf("job exit polled %d times while leader was running, want 0", got)
+		}
+
+		if err := child.Stop(); err != nil {
+			t.Fatalf("stop child: %v", err)
+		}
+		_ = child.Wait()
+		select {
+		case <-child.groupGone:
+		default:
+			t.Fatal("groupGone not closed after clean exit")
+		}
+		if got := polls.Load(); got > 2 {
+			t.Fatalf("clean exit polled job %d times, want <= 2", got)
+		}
+	})
+
+	t.Run("non-retryable job query error exits cleanly", func(t *testing.T) {
+		var polls atomic.Int32
+		queryJobProcessIDs = func(windows.Handle) ([]uint32, error) {
+			polls.Add(1)
+			return nil, windows.ERROR_INVALID_HANDLE
+		}
+
+		child := &Child{
+			leaderDone: make(chan struct{}),
+			groupGone:  make(chan struct{}),
+			now:        time.Now,
+		}
+		done := make(chan struct{})
+		go func() {
+			child.observeJobExit()
+			close(done)
+		}()
+
+		time.Sleep(3 * processGroupPollInterval)
+		if got := polls.Load(); got != 0 {
+			t.Fatalf("job exit polled %d times before leaderDone, want 0", got)
+		}
+
+		close(child.leaderDone)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("observeJobExit did not exit on non-retryable query error")
+		}
+		select {
+		case <-child.groupGone:
+		default:
+			t.Fatal("groupGone not closed on non-retryable query error")
+		}
+		if got := polls.Load(); got != 1 {
+			t.Fatalf("polls on non-retryable error = %d, want 1", got)
+		}
+	})
+
+	t.Run("retries transient list change error", func(t *testing.T) {
+		var polls atomic.Int32
+		queryJobProcessIDs = func(windows.Handle) ([]uint32, error) {
+			if polls.Add(1) == 1 {
+				return nil, errJobProcessListChanged
+			}
+			return nil, nil
+		}
+
+		child := &Child{
+			leaderDone: make(chan struct{}),
+			groupGone:  make(chan struct{}),
+			now:        time.Now,
+		}
+		done := make(chan struct{})
+		go func() {
+			child.observeJobExit()
+			close(done)
+		}()
+
+		close(child.leaderDone)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("observeJobExit did not exit after transient error recovered")
+		}
+		if got := polls.Load(); got != 2 {
+			t.Fatalf("polls = %d, want 2", got)
+		}
+	})
 }

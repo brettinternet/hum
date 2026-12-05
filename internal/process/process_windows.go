@@ -26,11 +26,12 @@ import (
 )
 
 const (
-	processGroupPollInterval = 10 * time.Millisecond
-	captureDrainTimeout      = 100 * time.Millisecond
-	captureHardTimeout       = time.Second
-	defaultIdleFlush         = 100 * time.Millisecond
-	windowsStopExitCode      = 1
+	processGroupPollInterval    = 10 * time.Millisecond
+	processGroupMaxPollInterval = 200 * time.Millisecond
+	captureDrainTimeout         = 100 * time.Millisecond
+	captureHardTimeout          = time.Second
+	defaultIdleFlush            = 100 * time.Millisecond
+	windowsStopExitCode         = 1
 	// PROC_THREAD_ATTRIBUTE_JOB_LIST is available on Windows 10 version 1709
 	// and later. Assigning the job during process creation prevents a newly
 	// launched process from creating descendants before it is contained.
@@ -993,21 +994,60 @@ func (c *Child) closePseudoConsole() {
 	close(c.ttyConsoleClosed)
 }
 
+var (
+	errJobProcessListChanged = errors.New("job process list changed while querying")
+	queryJobProcessIDs       = jobProcessIDs
+)
+
 func (c *Child) observeJobExit() {
-	ticker := time.NewTicker(processGroupPollInterval)
-	defer ticker.Stop()
-	for {
+	select {
+	case <-c.leaderDone:
+	case <-c.groupGone:
+		return
+	}
+	if c.waitForJobExit() {
+		c.mu.Lock()
+		c.markGroupEndedLocked()
+		c.mu.Unlock()
+	}
+}
+
+func (c *Child) waitForJobExit() bool {
+	check := func() bool {
 		c.mu.Lock()
 		job := c.ownedJobHandle
 		c.mu.Unlock()
-		ids, err := jobProcessIDs(job)
-		if err == nil && len(ids) == 0 {
-			c.mu.Lock()
-			c.markGroupEndedLocked()
-			c.mu.Unlock()
-			return
+		ids, err := queryJobProcessIDs(job)
+		if err == nil {
+			return len(ids) == 0
 		}
-		<-ticker.C
+		return !errors.Is(err, errJobProcessListChanged)
+	}
+
+	select {
+	case <-c.groupGone:
+		return false
+	default:
+	}
+	if check() {
+		return true
+	}
+
+	interval := processGroupPollInterval
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-c.groupGone:
+			return false
+		case <-timer.C:
+		}
+		if check() {
+			return true
+		}
+		interval = min(interval*2, processGroupMaxPollInterval)
+		timer.Reset(interval)
 	}
 }
 
@@ -1200,7 +1240,7 @@ func jobProcessIDs(job windows.Handle) ([]uint32, error) {
 		}
 		bufferSize = required
 	}
-	return nil, errors.New("job process list changed while querying")
+	return nil, errJobProcessListChanged
 }
 
 // ResolveExecutable resolves name using only the supplied environment and

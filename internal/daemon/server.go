@@ -41,16 +41,17 @@ const (
 // Managed processes are intentionally not children of any request handler:
 // closing a client connection only cancels that request's response stream.
 type Server struct {
-	owner            *runtimeOwner
-	paths            RuntimePaths
-	listener         net.Listener
-	supervisor       *app.Supervisor
-	version          int
-	maxLine          int
-	handshakeTimeout time.Duration
-	log              *boundedLog
-	warnings         []protocol.StartupWarning
-	unresolvedDone   chan struct{}
+	owner                 *runtimeOwner
+	paths                 RuntimePaths
+	listener              net.Listener
+	supervisor            *app.Supervisor
+	version               int
+	maxLine               int
+	handshakeTimeout      time.Duration
+	log                   *boundedLog
+	warnings              []protocol.StartupWarning
+	unresolvedDone        chan struct{}
+	unresolvedMonitorDone chan struct{}
 
 	projectsMu sync.Mutex
 	projects   map[string]struct{}
@@ -152,34 +153,40 @@ func NewServer(cfg Config) (*Server, error) {
 	// The lock serializes only setup. It remains as a stable inode and is
 	// reacquired by cleanup so startup and teardown cannot race.
 	owner.unlockStartup()
-	projects := make(map[string]struct{})
-	for _, item := range supervisor.UnresolvedProcesses() {
+	unresolved := supervisor.UnresolvedProcesses()
+	projects := make(map[string]struct{}, len(unresolved))
+	for _, item := range unresolved {
 		projects[item.Root] = struct{}{}
 	}
 	server := &Server{
-		owner:            owner,
-		paths:            paths,
-		listener:         listener,
-		supervisor:       supervisor,
-		version:          version,
-		maxLine:          maxLine,
-		handshakeTimeout: defaultHandshakeTimeout,
-		log:              log,
-		projects:         projects,
-		eventOps:         make(map[string]eventOperation),
-		histories:        make(map[string]*EventHistory),
-		eventQueue:       make(chan queuedHistoryEvent, 1024),
-		serveDone:        make(chan struct{}),
-		ready:            make(chan struct{}),
-		shutdownDone:     make(chan struct{}),
-		closing:          make(chan struct{}),
-		warnings:         append([]protocol.StartupWarning(nil), warnings...),
-		unresolvedDone:   make(chan struct{}),
-		conns:            make(map[net.Conn]struct{}),
+		owner:                 owner,
+		paths:                 paths,
+		listener:              listener,
+		supervisor:            supervisor,
+		version:               version,
+		maxLine:               maxLine,
+		handshakeTimeout:      defaultHandshakeTimeout,
+		log:                   log,
+		projects:              projects,
+		eventOps:              make(map[string]eventOperation),
+		histories:             make(map[string]*EventHistory),
+		eventQueue:            make(chan queuedHistoryEvent, 1024),
+		serveDone:             make(chan struct{}),
+		ready:                 make(chan struct{}),
+		shutdownDone:          make(chan struct{}),
+		closing:               make(chan struct{}),
+		warnings:              append([]protocol.StartupWarning(nil), warnings...),
+		unresolvedDone:        make(chan struct{}),
+		unresolvedMonitorDone: make(chan struct{}),
+		conns:                 make(map[net.Conn]struct{}),
 	}
 	go server.writeHistoryEvents()
 	supervisor.SetLifecycleHook(server.recordLifecycle)
-	go server.monitorUnresolved()
+	if len(unresolved) > 0 {
+		go server.monitorUnresolved()
+	} else {
+		close(server.unresolvedMonitorDone)
+	}
 	return server, nil
 }
 
@@ -199,20 +206,34 @@ func (s *Server) StartupWarnings() []protocol.StartupWarning {
 }
 
 func (s *Server) monitorUnresolved() {
+	defer close(s.unresolvedMonitorDone)
+	if len(s.supervisor.UnresolvedProcesses()) == 0 {
+		return
+	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			for _, item := range s.supervisor.UnresolvedProcesses() {
+			items := s.supervisor.UnresolvedProcesses()
+			if len(items) == 0 {
+				return
+			}
+			remaining := 0
+			for _, item := range items {
 				group := RuntimeGroup{Scope: item.Scope, ProjectRoot: item.Root, Name: item.Name, LeaderPID: item.PID, PGID: item.PGID, StartIdentity: item.StartIdentity}
 				if !recordedGroupAlive(group) {
 					// Keep blocking duplicate launches until durable state no longer
 					// claims the unresolved group.
 					if s.owner.removeProcess(item) == nil {
 						_ = s.supervisor.ClearUnresolvedScoped(item.Scope, item.Root, item.Name)
+						continue
 					}
 				}
+				remaining++
+			}
+			if remaining == 0 && len(s.supervisor.UnresolvedProcesses()) == 0 {
+				return
 			}
 		case <-s.unresolvedDone:
 			return

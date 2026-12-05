@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -284,6 +285,62 @@ func TestStalledHandshakeTimeoutAndIdleShutdown(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("idle connection was not closed on server shutdown")
+		}
+	})
+}
+
+func TestMonitorUnresolvedExitsWhenEmptyAndClearsStartupUnresolved(t *testing.T) {
+	t.Parallel()
+
+	t.Run("idle daemon does not keep monitor running", func(t *testing.T) {
+		t.Parallel()
+		server := testServer(t, Config{RuntimeDir: filepath.Join(shortRuntimeDir(t), "runtime")})
+		select {
+		case <-server.unresolvedMonitorDone:
+		default:
+			t.Fatal("monitorUnresolved running on daemon with no unresolved processes")
+		}
+	})
+
+	t.Run("clears startup unresolved record and exits", func(t *testing.T) {
+		t.Parallel()
+		cmd, done := startRuntimeTestGroup(t, false)
+		runtimeDir := filepath.Join(shortRuntimeDir(t), "runtime")
+		root := t.TempDir()
+		writePriorRuntimeState(t, runtimeDir, RuntimeGroup{
+			ProjectRoot:   root,
+			Name:          "reused",
+			LeaderPID:     cmd.Process.Pid,
+			PGID:          cmd.Process.Pid,
+			StartIdentity: mustProcessIdentity(t, cmd.Process.Pid) + "-different",
+		})
+		server := testServer(t, Config{RuntimeDir: runtimeDir, StopGrace: 20 * time.Millisecond})
+		if got := server.Supervisor().UnresolvedProcesses(); len(got) != 1 {
+			t.Fatalf("startup unresolved processes = %+v, want 1", got)
+		}
+		select {
+		case <-server.unresolvedMonitorDone:
+			t.Fatal("monitorUnresolved exited while unresolved process was still alive")
+		default:
+		}
+
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("test process was not reaped")
+		}
+
+		select {
+		case <-server.unresolvedMonitorDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("monitorUnresolved did not exit after unresolved process cleared")
+		}
+		if got := server.Supervisor().UnresolvedProcesses(); len(got) != 0 {
+			t.Fatalf("unresolved processes after exit = %+v, want empty", got)
+		}
+		if got := readTestRuntimeState(t, server.Paths().State).Groups; len(got) != 0 {
+			t.Fatalf("durable state retained cleared unresolved group: %+v", got)
 		}
 	})
 }
