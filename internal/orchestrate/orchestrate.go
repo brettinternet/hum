@@ -1636,3 +1636,115 @@ func OrchestrateUp(ctx context.Context, options UpOptions, ops UpOperations) ([]
 func isZeroProcess(process Process) bool {
 	return process.Name == "" && process.Source == "" && process.Root == "" && process.Cwd == "" && process.PID == 0 && process.LaunchCursor == 0 && process.State == "" && len(process.Argv) == 0 && process.Readiness == nil
 }
+
+// RestartPlan describes the deterministic restart order and internal
+// prerequisite edges for a set of selected process names.
+type RestartPlan struct {
+	Order            []string
+	Prerequisites    map[string][]string
+	HasInternalAfter bool
+}
+
+// OrderRestartTargets orders selected process names for bulk restart.
+// Manifest-declared names come first in deterministic topological order
+// respecting direct and transitive after edges among selected targets
+// (prerequisites before dependents, breaking ties lexically). Non-declared
+// names follow in lexical order.
+func OrderRestartTargets(definitions []Definition, names []string) RestartPlan {
+	byName := make(map[string]Definition, len(definitions))
+	for _, definition := range definitions {
+		byName[definition.Name] = definition
+	}
+
+	declaredSet := make(map[string]struct{}, len(names))
+	declared := make([]string, 0, len(names))
+	adhocSet := make(map[string]struct{})
+	adhoc := make([]string, 0)
+	for _, name := range names {
+		if _, ok := byName[name]; ok {
+			if _, seen := declaredSet[name]; !seen {
+				declaredSet[name] = struct{}{}
+				declared = append(declared, name)
+			}
+			continue
+		}
+		if _, seen := adhocSet[name]; !seen {
+			adhocSet[name] = struct{}{}
+			adhoc = append(adhoc, name)
+		}
+	}
+	sort.Strings(declared)
+	sort.Strings(adhoc)
+
+	prereqs := make(map[string][]string, len(declared))
+	dependents := make(map[string][]string, len(declared))
+	inDegree := make(map[string]int, len(declared))
+	hasInternalAfter := false
+
+	for _, name := range declared {
+		visited := make(map[string]bool)
+		var walk func(string)
+		walk = func(current string) {
+			def, ok := byName[current]
+			if !ok {
+				return
+			}
+			for _, dep := range def.After {
+				if visited[dep] {
+					continue
+				}
+				visited[dep] = true
+				if dep != name {
+					if _, selected := declaredSet[dep]; selected {
+						prereqs[name] = append(prereqs[name], dep)
+					}
+				}
+				walk(dep)
+			}
+		}
+		walk(name)
+		sort.Strings(prereqs[name])
+		if len(prereqs[name]) != 0 {
+			hasInternalAfter = true
+			inDegree[name] = len(prereqs[name])
+			for _, dep := range prereqs[name] {
+				dependents[dep] = append(dependents[dep], name)
+			}
+		}
+	}
+
+	ready := make([]string, 0, len(declared))
+	for _, name := range declared {
+		if inDegree[name] == 0 {
+			ready = append(ready, name)
+		}
+	}
+
+	ordered := make([]string, 0, len(declared)+len(adhoc))
+	placed := make(map[string]bool, len(declared))
+	for len(ready) != 0 {
+		sort.Strings(ready)
+		current := ready[0]
+		ready = ready[1:]
+		ordered = append(ordered, current)
+		placed[current] = true
+		for _, dep := range dependents[current] {
+			inDegree[dep]--
+			if inDegree[dep] == 0 {
+				ready = append(ready, dep)
+			}
+		}
+	}
+	for _, name := range declared {
+		if !placed[name] {
+			ordered = append(ordered, name)
+		}
+	}
+	ordered = append(ordered, adhoc...)
+
+	return RestartPlan{
+		Order:            ordered,
+		Prerequisites:    prereqs,
+		HasInternalAfter: hasInternalAfter,
+	}
+}

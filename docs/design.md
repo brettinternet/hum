@@ -92,7 +92,7 @@ hum [--project DIR|-C DIR] events [<name>...] [--since DURATION] [--kind lifecyc
 hum [--project DIR|-C DIR] wait <name> [--after-cursor N] [--session-id ID] [--match REGEX] [--timeout DURATION] [--json]
 hum [--project DIR|-C DIR] input <name> (--text TEXT | --base64 PADDED_VALUE) [--json]
 hum [--project DIR|-C DIR] signal <name> <signal> [--json]
-hum [--project DIR|-C DIR] restart <name>... [--no-wait] [--timeout DURATION] [--json]
+hum [--project DIR|-C DIR] restart (<name>... | --all | --changed) [--no-wait] [--timeout DURATION] [--json]
 hum [--project DIR|-C DIR] stop <name>... [--json]
 hum [--project DIR|-C DIR] remove (<name>... | --all) [--json]
 hum shutdown [--stop-processes] [--json]
@@ -130,10 +130,10 @@ no aliases.
 | `-m` | `--match` | `logs`, `wait`, `events` |
 | `-f` | `--follow` | `logs` |
 
-Long-only: `--force`, `--full`, `--since`, `--kind`, `--failed`, `--context`, `--session-id`,
-`--no-wait`, `--tty`, `--text`, `--base64`, `--stop-processes`, `--runtime-dir`, `--stop-grace`,
-`--output-bytes`, and `--completed-records`. `input` adds no short aliases,
-including for `--json`.
+Long-only: `--force`, `--full`, `--changed`, `--since`, `--kind`, `--failed`, `--context`,
+`--session-id`, `--no-wait`, `--tty`, `--text`, `--base64`, `--stop-processes`, `--runtime-dir`,
+`--stop-grace`, `--output-bytes`, and `--completed-records`. `remove --all` and `restart --all` are
+long-only; `input` adds no short aliases, including for `--json`.
 
 ### Selecting a project and manifest
 
@@ -419,7 +419,16 @@ restart.
   later names.
 - Outcomes are `restarted`, `completed`, `running_unverified`, `exited_before_ready`, `timed_out`,
   or `error`, with replacement PID (0 if none), launch cursor, readiness, and optional message, in
-  input order.
+  input order (or topological `after` order for `--all` / `--changed`).
+- `--all` restarts every active process in the selected project or global scope (never starting
+  stopped or exited processes); manifest-declared targets reload their definition and environment,
+  while ad-hoc targets reuse their retained spec. `--changed` restarts only active manifest-declared
+  processes in the current project whose definition or manifest environment changed (rejecting
+  `--global` and missing manifests). Both flags are mutually exclusive with each other and with
+  positional names. Selected targets run in topological `after` order (declared prerequisites first,
+  then ad-hoc targets lexically); `--no-wait` is rejected when selected targets have internal
+  `after` dependencies, a prerequisite readiness failure skips dependent targets, and an empty
+  selection exits 0 (`Nothing to restart.` in human output, no records in `--json`).
 
 For restart-with-work, `stop`, run the intermediate command, then `start`: the session keeps its
 followers.

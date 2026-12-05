@@ -29,7 +29,7 @@ func TestFlagAliases(t *testing.T) {
 		"logs":     {"session-id": nil, "stream": {"s"}, "tail": {"n"}, "after-cursor": {"c"}, "since": nil, "limit-bytes": {"b"}, "match": {"m"}, "context": nil, "follow": {"f"}, "json": {"j"}},
 		"wait":     {"session-id": nil, "after-cursor": {"c"}, "match": {"m"}, "timeout": {"t"}, "json": {"j"}},
 		"input":    {"text": nil, "base64": nil, "json": nil},
-		"restart":  {"no-wait": nil, "timeout": {"t"}, "json": {"j"}},
+		"restart":  {"all": nil, "changed": nil, "no-wait": nil, "timeout": {"t"}, "json": {"j"}},
 		"stop":     {"json": {"j"}},
 		"remove":   {"all": nil, "json": {"j"}},
 		"signal":   {"json": {"j"}},

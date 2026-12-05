@@ -60,7 +60,7 @@ Command-specific meanings are in [design.md](design.md).
 | Port lookup | `list --port PORT` | `schema_version`, `processes`; `incomplete` and `warnings` optional |
 | Single-process snapshot | named `status` | `schema_version`, `name`, `session_id`, `scope`, `tty`, `pid`, `pgid`, `cwd`, `argv`, `started_at`, `state`, `exit_status`, `restart_count`, `followers`, `restart`, `relaunches`, `stop_grace`, `stop_grace_inherited`, `next_cursor`; `ports` on running snapshots only |
 | Detached launch | detached `run` | `schema_version`, `name`, `session_id`, `pid`, `cursor`; launch metadata optional when unavailable |
-| Launch/restart record | `start`, `up`, `restart` | `schema_version`, `name`, `session_id`, `outcome`, `restart`, `relaunches`; other fields depend on the outcome |
+| Launch/restart record | `start`, `up`, `restart` | `schema_version`, `name`, `session_id`, `outcome`, `restart`, `relaunches`; other fields depend on the outcome (`restart --all` / `--changed` emit zero records when nothing is selected) |
 | Stop/remove/down record | `stop`, `remove`, `down` | `schema_version`, `name`, `status`; `process` and `message` optional |
 | Signal acknowledgement | `signal` | `schema_version`, `name`, `status`, `signal` |
 | Input acknowledgement | `input` | `schema_version`, `name`, `bytes`, `launch_cursor` |

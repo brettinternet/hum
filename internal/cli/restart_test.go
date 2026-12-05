@@ -4,6 +4,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -430,6 +431,456 @@ processes:
 		}
 		if len(stopShutdownNonEmptyLines(stdout)) != 2 {
 			t.Fatalf("timeout precedence output = %q", stdout)
+		}
+	})
+}
+
+func assertRestartV1Record(t *testing.T, line string) restartOutputResult {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(line), &raw); err != nil {
+		t.Fatalf("decode restart JSON %q: %v", line, err)
+	}
+	for _, field := range []string{"schema_version", "name", "session_id", "outcome", "readiness", "pid", "launch_cursor", "restart", "relaunches"} {
+		if raw[field] == nil {
+			t.Fatalf("restart JSON record omits %q: %s", field, line)
+		}
+	}
+	var version int
+	if err := json.Unmarshal(raw["schema_version"], &version); err != nil || version != 1 {
+		t.Fatalf("schema_version = %s, want 1", raw["schema_version"])
+	}
+	var result restartOutputResult
+	if err := json.Unmarshal([]byte(line), &result); err != nil {
+		t.Fatalf("unmarshal restartOutputResult: %v", err)
+	}
+	return result
+}
+
+func isRestartUsageError(err error) bool {
+	var usageErr cliUsageError
+	return errors.As(err, &usageErr)
+}
+
+func TestRestartFlagsValidation(t *testing.T) {
+	t.Run("mutually exclusive and missing selectors", func(t *testing.T) {
+		root := stopShutdownTestProject(t)
+		writeManifestCLITestFile(t, root, "version: 1\nprocesses:\n  api:\n    argv: [/bin/sh, -c, sleep 30]\n")
+		_, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{name: "no args or flags", args: []string{"restart"}},
+			{name: "all and changed", args: []string{"restart", "--all", "--changed"}},
+			{name: "all with name", args: []string{"restart", "--all", "api"}},
+			{name: "changed with name", args: []string{"restart", "--changed", "api"}},
+			{name: "global with changed", args: []string{"restart", "--global", "--changed"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := stopShutdownRun(t, tc.args...)
+				if err == nil || !isRestartUsageError(err) {
+					t.Fatalf("%v: err=%v, want CLI usage error", tc.args, err)
+				}
+			})
+		}
+	})
+
+	t.Run("changed requires manifest", func(t *testing.T) {
+		_ = stopShutdownTestProject(t)
+		_, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+		_, _, err := stopShutdownRun(t, "restart", "--changed")
+		if err == nil {
+			t.Fatal("restart --changed without manifest succeeded")
+		}
+	})
+
+	t.Run("no-wait rejected with internal after edges", func(t *testing.T) {
+		root := stopShutdownTestProject(t)
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  db:
+    argv: [/bin/sh, -c, "printf ready; sleep 30"]
+    ready: {match: ready}
+  api:
+    argv: [/bin/sh, -c, "sleep 30"]
+    after: [db]
+`)
+		_, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		if stdout, stderr, err := stopShutdownRun(t, "up", "--detach", "--json"); err != nil || stderr != "" {
+			t.Fatalf("up: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		_, _, err := stopShutdownRun(t, "restart", "--all", "--no-wait")
+		if err == nil || !isRestartUsageError(err) {
+			t.Fatalf("restart --all --no-wait: err=%v, want CLI usage error", err)
+		}
+
+		// Edit both so --changed selects both db and api.
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  db:
+    argv: [/bin/sh, -c, "printf ready; sleep 31"]
+    ready: {match: ready}
+  api:
+    argv: [/bin/sh, -c, "sleep 31"]
+    after: [db]
+`)
+		_, _, err = stopShutdownRun(t, "restart", "--changed", "--no-wait")
+		if err == nil || !isRestartUsageError(err) {
+			t.Fatalf("restart --changed --no-wait: err=%v, want CLI usage error", err)
+		}
+
+		// Stopping api leaves only db active, so no internal after edge exists.
+		if _, _, err := stopShutdownRun(t, "stop", "api"); err != nil {
+			t.Fatalf("stop api: %v", err)
+		}
+		if stdout, stderr, err := stopShutdownRun(t, "restart", "--all", "--no-wait", "--json"); err != nil || stderr != "" {
+			t.Fatalf("restart --all --no-wait single active: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+}
+
+func TestRestartAll(t *testing.T) {
+	t.Run("restarts only active processes and leaves stopped or exited alone", func(t *testing.T) {
+		root := stopShutdownTestProject(t)
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  web:
+    argv: [/bin/sh, -c, "sleep 30"]
+  stopped:
+    argv: [/bin/sh, -c, "sleep 30"]
+  oneshot:
+    argv: [/bin/sh, -c, "exit 0"]
+    ready: {exit: 0}
+`)
+		server, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		for _, name := range []string{"web", "stopped"} {
+			if stdout, stderr, err := stopShutdownRun(t, "start", "--json", "--no-wait", name); err != nil || stderr != "" {
+				t.Fatalf("start %s: err=%v stdout=%q stderr=%q", name, err, stdout, stderr)
+			}
+		}
+		if stdout, stderr, err := stopShutdownRun(t, "start", "--json", "oneshot"); err != nil || stderr != "" {
+			t.Fatalf("start oneshot: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		if _, _, err := stopShutdownRun(t, "stop", "stopped"); err != nil {
+			t.Fatalf("stop stopped: %v", err)
+		}
+		adhoc := stopShutdownStartProcess(t, server, root, "adhoc", []string{"/bin/sh", "-c", "sleep 30"})
+		var webBeforePID int
+		for _, p := range stopShutdownListActive(t, server, root) {
+			if p.Name == "web" {
+				webBeforePID = p.PID
+			}
+		}
+
+		// Update manifest for web to verify --all reloads manifest definition.
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  web:
+    argv: [/bin/sh, -c, "sleep 31"]
+  stopped:
+    argv: [/bin/sh, -c, "sleep 31"]
+  oneshot:
+    argv: [/bin/sh, -c, "exit 0"]
+`)
+
+		stdout, stderr, err := stopShutdownRun(t, "restart", "--all", "--json")
+		if err != nil || stderr != "" {
+			t.Fatalf("restart --all --json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		lines := stopShutdownNonEmptyLines(stdout)
+		if len(lines) != 2 {
+			t.Fatalf("restart --all records = %d, want 2: %q", len(lines), stdout)
+		}
+		first := assertRestartV1Record(t, lines[0])
+		second := assertRestartV1Record(t, lines[1])
+		if first.Name != "web" || second.Name != "adhoc" {
+			t.Fatalf("restart --all order = [%s, %s], want [web, adhoc]", first.Name, second.Name)
+		}
+		if first.PID == webBeforePID || first.Restarts != 1 || len(first.Argv) < 3 || first.Argv[2] != "sleep 31" {
+			t.Fatalf("web result = %#v (before PID %d)", first, webBeforePID)
+		}
+		if second.PID == adhoc.PID || second.Restarts != 1 {
+			t.Fatalf("adhoc result = %#v (before PID %d)", second, adhoc.PID)
+		}
+
+		active := stopShutdownListActive(t, server, root)
+		if len(active) != 2 {
+			t.Fatalf("active after restart --all = %d, want 2 (stopped and oneshot must stay inactive)", len(active))
+		}
+	})
+
+	t.Run("empty selection exits 0 cleanly", func(t *testing.T) {
+		_ = stopShutdownTestProject(t)
+		_, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		stdout, stderr, err := stopShutdownRun(t, "restart", "--all")
+		if err != nil || stderr != "" || stdout != "Nothing to restart.\n" {
+			t.Fatalf("restart --all empty human: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		stdout, stderr, err = stopShutdownRun(t, "restart", "--all", "--json")
+		if err != nil || stderr != "" || stdout != "" {
+			t.Fatalf("restart --all empty json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+
+	t.Run("global scope restarts active global processes", func(t *testing.T) {
+		_ = stopShutdownTestProject(t)
+		_, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		if stdout, stderr, err := stopShutdownRun(t, "--global", "run", "--detach", "gproc", "--", "/bin/sh", "-c", "sleep 30"); err != nil || stderr != "" {
+			t.Fatalf("global run: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		stdout, stderr, err := stopShutdownRun(t, "--global", "restart", "--all", "--json")
+		if err != nil || stderr != "" {
+			t.Fatalf("global restart --all: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		lines := stopShutdownNonEmptyLines(stdout)
+		if len(lines) != 1 {
+			t.Fatalf("global restart --all records = %d, want 1: %q", len(lines), stdout)
+		}
+		rec := assertRestartV1Record(t, lines[0])
+		if rec.Name != "gproc" || rec.Restarts != 1 {
+			t.Fatalf("global restart record = %#v", rec)
+		}
+	})
+}
+
+func TestRestartChanged(t *testing.T) {
+	root := stopShutdownTestProject(t)
+	envFile := filepath.Join(root, ".env")
+	if err := os.WriteFile(envFile, []byte("APP_MODE=v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeManifestCLITestFile(t, root, `version: 1
+environment:
+  files: [.env]
+processes:
+  unchanged:
+    argv: [/bin/sh, -c, "sleep 30"]
+  drifted:
+    argv: [/bin/sh, -c, "sleep 30"]
+  stopped:
+    argv: [/bin/sh, -c, "sleep 30"]
+`)
+	server, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+	t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+	if stdout, stderr, err := stopShutdownRun(t, "up", "--detach", "--json"); err != nil || stderr != "" {
+		t.Fatalf("up: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	if _, _, err := stopShutdownRun(t, "stop", "stopped"); err != nil {
+		t.Fatalf("stop stopped: %v", err)
+	}
+	adhoc := stopShutdownStartProcess(t, server, root, "adhoc", []string{"/bin/sh", "-c", "sleep 30"})
+
+	beforePID := map[string]int{}
+	for _, p := range stopShutdownListActive(t, server, root) {
+		beforePID[p.Name] = p.PID
+	}
+
+	// 1. Definition drift only: mutate drifted argv and stopped argv (keep .env unchanged).
+	writeManifestCLITestFile(t, root, `version: 1
+environment:
+  files: [.env]
+processes:
+  unchanged:
+    argv: [/bin/sh, -c, "sleep 30"]
+  drifted:
+    argv: [/bin/sh, -c, "sleep 31"]
+  stopped:
+    argv: [/bin/sh, -c, "sleep 31"]
+`)
+
+	stdout, stderr, err := stopShutdownRun(t, "restart", "--changed", "--json")
+	if err != nil || stderr != "" {
+		t.Fatalf("restart --changed (drift) --json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	lines := stopShutdownNonEmptyLines(stdout)
+	if len(lines) != 1 {
+		t.Fatalf("restart --changed (drift) records = %d, want 1: %q", len(lines), stdout)
+	}
+	driftedRec := assertRestartV1Record(t, lines[0])
+	if driftedRec.Name != "drifted" || driftedRec.PID == beforePID["drifted"] {
+		t.Fatalf("drifted record = %#v (before PID %d)", driftedRec, beforePID["drifted"])
+	}
+
+	afterDrift := map[string]int{}
+	for _, p := range stopShutdownListActive(t, server, root) {
+		afterDrift[p.Name] = p.PID
+	}
+	if afterDrift["unchanged"] != beforePID["unchanged"] {
+		t.Fatalf("unchanged PID changed on drift: before=%d after=%d", beforePID["unchanged"], afterDrift["unchanged"])
+	}
+	if afterDrift["adhoc"] != adhoc.PID {
+		t.Fatalf("adhoc PID changed on drift: before=%d after=%d", adhoc.PID, afterDrift["adhoc"])
+	}
+	if _, ok := afterDrift["stopped"]; ok {
+		t.Fatal("stopped process was unexpectedly started by --changed")
+	}
+
+	// 2. Environment change: mutate shared .env; both active declared processes restart.
+	if err := os.WriteFile(envFile, []byte("APP_MODE=v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err = stopShutdownRun(t, "restart", "--changed", "--json")
+	if err != nil || stderr != "" {
+		t.Fatalf("restart --changed (env) --json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	lines = stopShutdownNonEmptyLines(stdout)
+	if len(lines) != 2 {
+		t.Fatalf("restart --changed (env) records = %d, want 2: %q", len(lines), stdout)
+	}
+	first := assertRestartV1Record(t, lines[0])
+	second := assertRestartV1Record(t, lines[1])
+	if first.Name != "drifted" || second.Name != "unchanged" {
+		t.Fatalf("restart --changed (env) names = [%s, %s], want [drifted, unchanged]", first.Name, second.Name)
+	}
+	if first.PID == afterDrift["drifted"] || second.PID == afterDrift["unchanged"] {
+		t.Fatalf("env-changed processes did not get new PIDs: first=%#v second=%#v", first, second)
+	}
+
+	afterEnv := map[string]int{}
+	for _, p := range stopShutdownListActive(t, server, root) {
+		afterEnv[p.Name] = p.PID
+	}
+	if afterEnv["adhoc"] != adhoc.PID {
+		t.Fatalf("adhoc PID changed on env update: before=%d after=%d", adhoc.PID, afterEnv["adhoc"])
+	}
+	if _, ok := afterEnv["stopped"]; ok {
+		t.Fatal("stopped process was unexpectedly started by --changed on env update")
+	}
+
+	// 3. No changes left: exits 0 cleanly.
+	stdout, stderr, err = stopShutdownRun(t, "restart", "--changed")
+	if err != nil || stderr != "" || stdout != "Nothing to restart.\n" {
+		t.Fatalf("no-op restart --changed human: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+	stdout, stderr, err = stopShutdownRun(t, "restart", "--changed", "--json")
+	if err != nil || stderr != "" || stdout != "" {
+		t.Fatalf("no-op restart --changed json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+}
+
+func TestRestartOrder(t *testing.T) {
+	t.Run("restarts prerequisites first and waits for readiness", func(t *testing.T) {
+		root := stopShutdownTestProject(t)
+		traceFile := filepath.Join(root, "order.log")
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  api:
+    argv: [/bin/sh, -c, "echo api-start >> `+traceFile+`; printf api-ready; sleep 30"]
+    after: [db]
+    ready: {match: api-ready}
+  db:
+    argv: [/bin/sh, -c, "sleep 0.1; echo db-ready >> `+traceFile+`; printf db-ready; sleep 30"]
+    ready: {match: db-ready}
+`)
+		_, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		if stdout, stderr, err := stopShutdownRun(t, "up", "--detach", "--json"); err != nil || stderr != "" {
+			t.Fatalf("up: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		if err := os.WriteFile(traceFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		stdout, stderr, err := stopShutdownRun(t, "restart", "--all", "--json")
+		if err != nil || stderr != "" {
+			t.Fatalf("restart --all --json: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		lines := stopShutdownNonEmptyLines(stdout)
+		if len(lines) != 2 {
+			t.Fatalf("restart --all records = %d, want 2: %q", len(lines), stdout)
+		}
+		first := assertRestartV1Record(t, lines[0])
+		second := assertRestartV1Record(t, lines[1])
+		if first.Name != "db" || first.Outcome != "restarted" || first.Readiness != "ready" {
+			t.Fatalf("first record = %#v, want db restarted/ready", first)
+		}
+		if second.Name != "api" || second.Outcome != "restarted" || second.Readiness != "ready" {
+			t.Fatalf("second record = %#v, want api restarted/ready", second)
+		}
+		data, err := os.ReadFile(traceFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events := stopShutdownNonEmptyLines(string(data))
+		if len(events) != 2 || events[0] != "db-ready" || events[1] != "api-start" {
+			t.Fatalf("restart execution trace = %v, want [db-ready api-start]", events)
+		}
+	})
+
+	t.Run("prerequisite failure skips dependent and preserves exit code", func(t *testing.T) {
+		root := stopShutdownTestProject(t)
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  db:
+    argv: [/bin/sh, -c, "printf ready; sleep 30"]
+    ready: {match: ready}
+  api:
+    argv: [/bin/sh, -c, "sleep 30"]
+    after: [db]
+  standalone:
+    argv: [/bin/sh, -c, "sleep 30"]
+`)
+		server, runtimeDir := stopShutdownTestServer(t, 200*time.Millisecond)
+		t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+
+		if stdout, stderr, err := stopShutdownRun(t, "up", "--detach", "--json"); err != nil || stderr != "" {
+			t.Fatalf("up: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		beforePID := map[string]int{}
+		for _, p := range stopShutdownListActive(t, server, root) {
+			beforePID[p.Name] = p.PID
+		}
+
+		// Break db so it exits before readiness on restart.
+		writeManifestCLITestFile(t, root, `version: 1
+processes:
+  db:
+    argv: [/bin/sh, -c, "exit 1"]
+    ready: {match: ready}
+  api:
+    argv: [/bin/sh, -c, "sleep 30"]
+    after: [db]
+  standalone:
+    argv: [/bin/sh, -c, "sleep 30"]
+`)
+		stdout, stderr, err := stopShutdownRun(t, "restart", "--all", "--json")
+		if manifestCLIExitCode(err) != 3 || stderr != "" {
+			t.Fatalf("restart --all with broken prereq: code=%d err=%v stdout=%q stderr=%q", manifestCLIExitCode(err), err, stdout, stderr)
+		}
+		lines := stopShutdownNonEmptyLines(stdout)
+		if len(lines) != 2 {
+			t.Fatalf("records = %d, want 2 (db + standalone, api skipped): %q", len(lines), stdout)
+		}
+		first := assertRestartV1Record(t, lines[0])
+		second := assertRestartV1Record(t, lines[1])
+		if first.Name != "db" || first.Outcome != "exited_before_ready" {
+			t.Fatalf("first record = %#v, want db exited_before_ready", first)
+		}
+		if second.Name != "standalone" || second.Outcome != "running_unverified" {
+			t.Fatalf("second record = %#v, want standalone running_unverified", second)
+		}
+		for _, p := range stopShutdownListActive(t, server, root) {
+			if p.Name == "api" && p.PID != beforePID["api"] {
+				t.Fatalf("dependent api was restarted despite failed prerequisite: before=%d after=%d", beforePID["api"], p.PID)
+			}
+			if p.Name == "standalone" && p.PID == beforePID["standalone"] {
+				t.Fatal("independent standalone was not restarted")
+			}
 		}
 	})
 }
