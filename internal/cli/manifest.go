@@ -467,21 +467,11 @@ func cliOrchestrateDefinition(definition project.Definition) orchestrate.Definit
 		Cwd: definition.Cwd, After: append([]string(nil), definition.After...), TTY: definition.TTY,
 		Restart: restartPolicy(definition), StopGrace: definition.StopGrace,
 	}
-	if definition.Ready != nil {
-		method, target := "match", definition.Ready.HTTP
-		if len(definition.Ready.Exec) != 0 {
-			method, target = "exec", ""
+	if ready := readinessConfig(definition); ready != nil {
+		shared.Ready = &orchestrate.ReadinessConfig{
+			Method: ready.Method, Target: ready.Target, Match: ready.Match,
+			Argv: ready.Argv, Interval: ready.Interval, Timeout: ready.Timeout,
 		}
-		if definition.Ready.TCP != "" {
-			method, target = "tcp", definition.Ready.TCP
-		}
-		if definition.Ready.HTTP != "" {
-			method, target = "http", definition.Ready.HTTP
-		}
-		if definition.Ready.Exit != nil {
-			method, target = "exit", ""
-		}
-		shared.Ready = &orchestrate.ReadinessConfig{Method: method, Target: target, Match: definition.Ready.Match, Argv: append([]string(nil), definition.Ready.Exec...), Interval: definition.Ready.Interval, Timeout: definition.Ready.Timeout}
 	}
 	return shared
 }
