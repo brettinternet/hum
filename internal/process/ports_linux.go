@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type linuxMember struct {
@@ -20,19 +21,153 @@ type linuxMember struct {
 	netns    string
 }
 
+type linuxProcScan struct {
+	byPGID      map[int]map[int]procStat
+	diagnostics []string
+	denied      bool
+}
+
+type cachedListenTable struct {
+	rows        map[string]procListener
+	diagnostics []string
+	denied      bool
+}
+
+type linuxLookupCache struct {
+	mu           sync.Mutex
+	scan         *linuxProcScan
+	scanning     chan struct{}
+	tables       map[string]cachedListenTable
+	tableLoading map[string]chan struct{}
+}
+
+func newLinuxLookupCache() *linuxLookupCache {
+	return &linuxLookupCache{
+		tables:       make(map[string]cachedListenTable),
+		tableLoading: make(map[string]chan struct{}),
+	}
+}
+
+func (c *linuxLookupCache) procSnapshot(ctx context.Context, pfs linuxProcFS) (*linuxProcScan, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		if c.scan != nil {
+			scan := c.scan
+			c.mu.Unlock()
+			return scan, nil
+		}
+		if c.scanning != nil {
+			wait := c.scanning
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		c.scanning = done
+		c.mu.Unlock()
+
+		scan, err := scanProcMembers(ctx, pfs)
+
+		c.mu.Lock()
+		if err == nil && ctx.Err() == nil {
+			c.scan = scan
+		}
+		c.scanning = nil
+		close(done)
+		c.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return scan, nil
+	}
+}
+
+func (c *linuxLookupCache) listenRows(ctx context.Context, netns string, pid int, pfs linuxProcFS) (map[string]procListener, bool, []string, bool) {
+	for {
+		if ctx.Err() != nil {
+			return nil, false, nil, false
+		}
+		c.mu.Lock()
+		if entry, ok := c.tables[netns]; ok {
+			c.mu.Unlock()
+			return entry.rows, true, entry.diagnostics, entry.denied
+		}
+		if wait, ok := c.tableLoading[netns]; ok {
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, false, nil, false
+			}
+		}
+		done := make(chan struct{})
+		c.tableLoading[netns] = done
+		c.mu.Unlock()
+
+		rows, read, diagnostics, denied := linuxListenRows(pid, pfs)
+
+		c.mu.Lock()
+		if read {
+			c.tables[netns] = cachedListenTable{
+				rows:        rows,
+				diagnostics: diagnostics,
+				denied:      denied,
+			}
+		}
+		delete(c.tableLoading, netns)
+		close(done)
+		c.mu.Unlock()
+		return rows, read, diagnostics, denied
+	}
+}
+
 func inspectGroupPorts(ctx context.Context, pgid, leaderPID int, leaderIdentity string) PortsResult {
+	return inspectGroupPortsWithFS(ctx, pgid, leaderPID, leaderIdentity, defaultLinuxProcFS())
+}
+
+func inspectGroupPortsWithFS(ctx context.Context, pgid, leaderPID int, leaderIdentity string, pfs linuxProcFS) PortsResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if pgid <= 0 || leaderPID <= 0 || leaderIdentity == "" {
 		return emptyPorts(PortsUnavailable, "launch identity is unavailable")
 	}
-	members, diagnostics, denied, err := linuxGroupMembers(ctx, pgid)
-	if err != nil {
-		if denied {
-			return emptyPorts(PortsDenied, err.Error())
+	cache, _ := portLookupCacheFromContext(ctx, func() any {
+		return newLinuxLookupCache()
+	}).(*linuxLookupCache)
+
+	var (
+		members     map[int]linuxMember
+		diagnostics []string
+		denied      bool
+		err         error
+	)
+	if cache != nil {
+		var scan *linuxProcScan
+		scan, err = cache.procSnapshot(ctx, pfs)
+		if err != nil {
+			if isPermissionError(err) {
+				return emptyPorts(PortsDenied, err.Error())
+			}
+			return emptyPorts(PortsUnavailable, err.Error())
 		}
-		return emptyPorts(PortsUnavailable, err.Error())
+		members, diagnostics, denied = linuxGroupMembersFromScan(ctx, pfs, scan, pgid)
+	} else {
+		members, diagnostics, denied, err = linuxGroupMembers(ctx, pfs, pgid)
+		if err != nil {
+			if denied {
+				return emptyPorts(PortsDenied, err.Error())
+			}
+			return emptyPorts(PortsUnavailable, err.Error())
+		}
 	}
 	if member, ok := members[leaderPID]; ok && member.identity != leaderIdentity {
 		return emptyPorts(PortsUnavailable, "launch identity changed during listener inspection")
@@ -49,7 +184,7 @@ func inspectGroupPorts(ctx context.Context, pgid, leaderPID int, leaderIdentity 
 		if ctx.Err() != nil {
 			break
 		}
-		inodes, fdDiagnostics, fdDenied := linuxSocketInodes(ctx, member.pid)
+		inodes, fdDiagnostics, fdDenied := pfs.readSocketInodes(ctx, member.pid)
 		diagnostics = append(diagnostics, fdDiagnostics...)
 		denied = denied || fdDenied
 		if len(inodes) == 0 {
@@ -59,7 +194,11 @@ func inspectGroupPorts(ctx context.Context, pgid, leaderPID int, leaderIdentity 
 		if !cached {
 			var read, tableDenied bool
 			var tableDiagnostics []string
-			rows, read, tableDiagnostics, tableDenied = linuxListenRows(member.pid)
+			if cache != nil {
+				rows, read, tableDiagnostics, tableDenied = cache.listenRows(ctx, member.netns, member.pid, pfs)
+			} else {
+				rows, read, tableDiagnostics, tableDenied = linuxListenRows(member.pid, pfs)
+			}
 			diagnostics = append(diagnostics, tableDiagnostics...)
 			denied = denied || tableDenied
 			if read {
@@ -75,11 +214,11 @@ func inspectGroupPorts(ctx context.Context, pgid, leaderPID int, leaderIdentity 
 	listeners := builder.listeners()
 	valid := make(map[int]struct{}, len(members))
 	for pid, member := range members {
-		current, verifyErr := readProcStat(pid)
+		current, verifyErr := pfs.readProcStat(pid)
 		if verifyErr != nil || !linuxLiveMember(current, pgid) || current.identity != member.identity {
 			if verifyErr != nil && !errors.Is(verifyErr, os.ErrNotExist) {
 				diagnostics = append(diagnostics, fmt.Sprintf("pid %d membership recheck: %v", pid, verifyErr))
-				denied = denied || errors.Is(verifyErr, os.ErrPermission)
+				denied = denied || isPermissionError(verifyErr)
 			}
 			continue
 		}
@@ -111,7 +250,7 @@ func linuxSocketInodes(ctx context.Context, pid int) (map[string]struct{}, []str
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, false
 		}
-		return nil, []string{fmt.Sprintf("pid %d file descriptors: %v", pid, err)}, errors.Is(err, os.ErrPermission)
+		return nil, []string{fmt.Sprintf("pid %d file descriptors: %v", pid, err)}, isPermissionError(err)
 	}
 	inodes := make(map[string]struct{})
 	var diagnostics []string
@@ -124,7 +263,7 @@ func linuxSocketInodes(ctx context.Context, pid int) (map[string]struct{}, []str
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				diagnostics = append(diagnostics, fmt.Sprintf("pid %d file descriptor: %v", pid, err))
-				denied = denied || errors.Is(err, os.ErrPermission)
+				denied = denied || isPermissionError(err)
 			}
 			continue
 		}
@@ -138,17 +277,17 @@ func linuxSocketInodes(ctx context.Context, pid int) (map[string]struct{}, []str
 // linuxListenRows reads LISTEN rows from pid's network namespace. read reports
 // whether at least one table was observed, so a member that exits mid-read does
 // not hide the namespace's listeners from other members.
-func linuxListenRows(pid int) (map[string]procListener, bool, []string, bool) {
+func linuxListenRows(pid int, pfs linuxProcFS) (map[string]procListener, bool, []string, bool) {
 	rows := make(map[string]procListener)
 	read := false
 	var diagnostics []string
 	denied := false
 	for _, table := range []string{"tcp", "tcp6"} {
-		data, err := readProcTCPTable(filepath.Join("/proc", strconv.Itoa(pid), "net", table))
+		data, err := pfs.readTCPTable(pid, table)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				diagnostics = append(diagnostics, fmt.Sprintf("pid %d %s table: %v", pid, table, err))
-				denied = denied || errors.Is(err, os.ErrPermission)
+				denied = denied || isPermissionError(err)
 			}
 			continue
 		}
@@ -164,38 +303,102 @@ func linuxListenRows(pid int) (map[string]procListener, bool, []string, bool) {
 	return rows, read, diagnostics, denied
 }
 
-func linuxGroupMembers(ctx context.Context, pgid int) (map[int]linuxMember, []string, bool, error) {
-	entries, err := os.ReadDir("/proc")
+func scanProcMembers(ctx context.Context, pfs linuxProcFS) (*linuxProcScan, error) {
+	pids, err := pfs.listProcPIDs()
 	if err != nil {
-		return nil, nil, errors.Is(err, os.ErrPermission), fmt.Errorf("read procfs: %w", err)
+		return nil, fmt.Errorf("read procfs: %w", err)
+	}
+	scan := &linuxProcScan{
+		byPGID: make(map[int]map[int]procStat),
+	}
+	for _, pid := range pids {
+		if ctx.Err() != nil {
+			return scan, nil
+		}
+		stat, readErr := pfs.readProcStat(pid)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				continue
+			}
+			if isPermissionError(readErr) {
+				foreign, gone := pfs.isForeignProcPID(pid)
+				if gone || foreign {
+					continue
+				}
+			}
+			scan.diagnostics = append(scan.diagnostics, fmt.Sprintf("pid %d process identity: %v", pid, readErr))
+			scan.denied = scan.denied || isPermissionError(readErr)
+			continue
+		}
+		if stat.pgid <= 0 || stat.state == "Z" || stat.state == "X" {
+			continue
+		}
+		group := scan.byPGID[stat.pgid]
+		if group == nil {
+			group = make(map[int]procStat)
+			scan.byPGID[stat.pgid] = group
+		}
+		group[pid] = stat
+	}
+	return scan, nil
+}
+
+func linuxGroupMembersFromScan(ctx context.Context, pfs linuxProcFS, scan *linuxProcScan, pgid int) (map[int]linuxMember, []string, bool) {
+	members := make(map[int]linuxMember)
+	diagnostics := append([]string(nil), scan.diagnostics...)
+	denied := scan.denied
+	for pid, stat := range scan.byPGID[pgid] {
+		if ctx.Err() != nil {
+			return members, diagnostics, denied
+		}
+		namespace, nsErr := pfs.readNetNS(pid)
+		if nsErr != nil {
+			if !errors.Is(nsErr, os.ErrNotExist) {
+				diagnostics = append(diagnostics, fmt.Sprintf("pid %d network namespace: %v", pid, nsErr))
+				denied = denied || isPermissionError(nsErr)
+			}
+			continue
+		}
+		members[pid] = linuxMember{pid: pid, identity: stat.identity, netns: namespace}
+	}
+	return members, diagnostics, denied
+}
+
+func linuxGroupMembers(ctx context.Context, pfs linuxProcFS, pgid int) (map[int]linuxMember, []string, bool, error) {
+	pids, err := pfs.listProcPIDs()
+	if err != nil {
+		return nil, nil, isPermissionError(err), fmt.Errorf("read procfs: %w", err)
 	}
 	members := make(map[int]linuxMember)
 	var diagnostics []string
 	denied := false
-	for _, entry := range entries {
+	for _, pid := range pids {
 		if ctx.Err() != nil {
 			return members, diagnostics, denied, nil
 		}
-		pid, parseErr := strconv.Atoi(entry.Name())
-		if parseErr != nil || pid <= 0 {
-			continue
-		}
-		stat, readErr := readProcStat(pid)
+		stat, readErr := pfs.readProcStat(pid)
 		if readErr != nil {
-			if !errors.Is(readErr, os.ErrNotExist) {
-				diagnostics = append(diagnostics, fmt.Sprintf("pid %d process identity: %v", pid, readErr))
-				denied = denied || errors.Is(readErr, os.ErrPermission)
+			if errors.Is(readErr, os.ErrNotExist) {
+				continue
 			}
+			if isPermissionError(readErr) {
+				foreign, gone := pfs.isForeignProcPID(pid)
+				if gone || foreign {
+					continue
+				}
+			}
+			diagnostics = append(diagnostics, fmt.Sprintf("pid %d process identity: %v", pid, readErr))
+			denied = denied || isPermissionError(readErr)
 			continue
 		}
 		if !linuxLiveMember(stat, pgid) {
 			continue
 		}
-		namespace, nsErr := os.Readlink(filepath.Join("/proc", entry.Name(), "ns", "net"))
+		namespace, nsErr := pfs.readNetNS(pid)
 		if nsErr != nil {
 			if !errors.Is(nsErr, os.ErrNotExist) {
 				diagnostics = append(diagnostics, fmt.Sprintf("pid %d network namespace: %v", pid, nsErr))
-				denied = denied || errors.Is(nsErr, os.ErrPermission)
+				denied = denied || isPermissionError(nsErr)
 			}
 			continue
 		}

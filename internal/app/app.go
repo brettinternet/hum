@@ -3072,6 +3072,7 @@ func (s *Supervisor) lookupPortWithBounds(ctx context.Context, port uint16, time
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	lookupCtx = process.WithPortLookupCache(lookupCtx)
 
 	candidates := make([]portLookupCandidate, 0)
 	s.mu.RLock()

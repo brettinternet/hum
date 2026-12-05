@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const (
@@ -32,6 +33,45 @@ type PortsResult struct {
 // way to enumerate members of their owned process group.
 type PortInspector interface {
 	InspectPorts(context.Context) PortsResult
+}
+
+type portLookupCacheKey struct{}
+
+type portLookupCacheSlot struct {
+	mu    sync.Mutex
+	value any
+}
+
+// WithPortLookupCache returns a context carrying a per-lookup cache slot so
+// platform inspectors that scan host-wide process tables can share one
+// snapshot across multiple InspectPorts calls within the same lookup.
+func WithPortLookupCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Value(portLookupCacheKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, portLookupCacheKey{}, &portLookupCacheSlot{})
+}
+
+// Reference for non-Linux builds where platform inspectors do not use the cache.
+var _ = portLookupCacheFromContext
+
+func portLookupCacheFromContext(ctx context.Context, init func() any) any {
+	if ctx == nil {
+		return nil
+	}
+	slot, ok := ctx.Value(portLookupCacheKey{}).(*portLookupCacheSlot)
+	if !ok || slot == nil {
+		return nil
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.value == nil {
+		slot.value = init()
+	}
+	return slot.value
 }
 
 type portKey struct {
