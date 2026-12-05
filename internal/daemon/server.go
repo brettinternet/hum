@@ -81,6 +81,8 @@ type Server struct {
 	shutdownDone      chan struct{}
 	shutdownErr       error
 	shutdownResponses sync.WaitGroup
+	inFlightLaunches  int
+	launchesIdle      chan struct{}
 	followers         sync.WaitGroup
 	closing           chan struct{}
 	unresolvedOnce    sync.Once
@@ -401,26 +403,75 @@ func (s *Server) Shutdown(ctx context.Context, force bool) error {
 	return s.shutdown(force)
 }
 
+func (s *Server) admitLaunch() bool {
+	s.shutdownMu.Lock()
+	defer s.shutdownMu.Unlock()
+	if s.shutdownStarted {
+		return false
+	}
+	s.inFlightLaunches++
+	return true
+}
+
+func (s *Server) finishLaunch() {
+	s.shutdownMu.Lock()
+	s.inFlightLaunches--
+	if s.inFlightLaunches == 0 && s.launchesIdle != nil {
+		close(s.launchesIdle)
+		s.launchesIdle = nil
+	}
+	s.shutdownMu.Unlock()
+}
+
+func (s *Server) waitLaunchesDrained() {
+	s.shutdownMu.Lock()
+	for s.inFlightLaunches > 0 {
+		ch := s.launchesIdle
+		if ch == nil {
+			ch = make(chan struct{})
+			s.launchesIdle = ch
+		}
+		s.shutdownMu.Unlock()
+		<-ch
+		s.shutdownMu.Lock()
+	}
+	s.shutdownMu.Unlock()
+}
+
 func (s *Server) shutdown(force bool) error {
 	s.shutdownMu.Lock()
-	if s.shutdownStarted {
-		done := s.shutdownDone
-		s.shutdownMu.Unlock()
-		<-done
-		s.shutdownMu.Lock()
-		err := s.shutdownErr
-		s.shutdownMu.Unlock()
-		return err
-	}
-	if !force {
-		if names := s.activeProcessNames(); len(names) != 0 {
+	for {
+		if s.shutdownStarted {
+			done := s.shutdownDone
 			s.shutdownMu.Unlock()
-			return &ActiveProcessesError{Names: names}
+			<-done
+			s.shutdownMu.Lock()
+			err := s.shutdownErr
+			s.shutdownMu.Unlock()
+			return err
 		}
+		if !force {
+			if names := s.activeProcessNames(); len(names) != 0 {
+				s.shutdownMu.Unlock()
+				return &ActiveProcessesError{Names: names}
+			}
+			if s.inFlightLaunches > 0 {
+				ch := s.launchesIdle
+				if ch == nil {
+					ch = make(chan struct{})
+					s.launchesIdle = ch
+				}
+				s.shutdownMu.Unlock()
+				<-ch
+				s.shutdownMu.Lock()
+				continue
+			}
+		}
+		s.shutdownStarted = true
+		s.unresolvedOnce.Do(func() { close(s.unresolvedDone) })
+		s.shutdownMu.Unlock()
+		break
 	}
-	s.shutdownStarted = true
-	s.unresolvedOnce.Do(func() { close(s.unresolvedDone) })
-	s.shutdownMu.Unlock()
 
 	var shutdownErr error
 	// Supervisor.Shutdown deliberately ignores caller cancellation while it
@@ -429,6 +480,9 @@ func (s *Server) shutdown(force bool) error {
 	if err := s.supervisor.Shutdown(context.Background()); err != nil {
 		shutdownErr = errors.Join(shutdownErr, err)
 	}
+	// Wait for any Start/Restart admitted before shutdownStarted to finish
+	// post-supervisor bookkeeping before flushing history and tearing down.
+	s.waitLaunchesDrained()
 	s.flushHistoryEvents()
 	s.closeHistoryWriters()
 	// Follow handlers must flush the supervisor shutdown error before the
@@ -1010,11 +1064,10 @@ func (s *Server) dispatchRequest(ctx context.Context, req *protocol.Request) (an
 			}
 			value.Root = canonical
 		}
-		s.shutdownMu.Lock()
-		if s.shutdownStarted {
-			s.shutdownMu.Unlock()
+		if !s.admitLaunch() {
 			return dispatchError(req.Op, app.ErrSupervisorClosed), false
 		}
+		defer s.finishLaunch()
 		if value.Cwd == "" {
 			value.Cwd = "."
 		}
@@ -1032,11 +1085,9 @@ func (s *Server) dispatchRequest(ctx context.Context, req *protocol.Request) (an
 			endOperation()
 		}
 		if err != nil {
-			s.shutdownMu.Unlock()
 			return dispatchError(req.Op, err), false
 		}
 		s.trackProcess(launched)
-		s.shutdownMu.Unlock()
 		s.appendHistory(value.Scope, value.Root, value.Cwd, operationID, reqEventOrigin(req, value.Origin), reqEventOperation(req, "start"), value.Name, "success", "")
 		item := protocolProcessFromApp(launched)
 		return protocol.StartResponse{Op: req.Op, OK: true, Process: &item, Warnings: s.StartupWarnings()}, false
@@ -1162,11 +1213,10 @@ func (s *Server) dispatchRequest(ctx context.Context, req *protocol.Request) (an
 			}
 			value.Root = canonical
 		}
-		s.shutdownMu.Lock()
-		if s.shutdownStarted {
-			s.shutdownMu.Unlock()
+		if !s.admitLaunch() {
 			return dispatchError(req.Op, app.ErrSupervisorClosed), false
 		}
+		defer s.finishLaunch()
 		if value.StopGrace == nil && value.Update && project.IsManifestSource(value.Source) {
 			value.StopGrace = manifestStopGrace(value.Root, value.Name, value.Source)
 		}
@@ -1182,11 +1232,9 @@ func (s *Server) dispatchRequest(ctx context.Context, req *protocol.Request) (an
 			endOperation()
 		}
 		if err != nil {
-			s.shutdownMu.Unlock()
 			return dispatchError(req.Op, err), false
 		}
 		s.trackProcess(launched)
-		s.shutdownMu.Unlock()
 		s.appendHistory(value.Scope, value.Root, value.Cwd, operationID, reqEventOrigin(req, value.Origin), reqEventOperation(req, "restart"), value.Name, "success", "explicit_restart")
 		snapshot := protocolProcessFromApp(launched)
 		return protocol.RestartResponse{Op: req.Op, OK: true, Process: &snapshot}, false

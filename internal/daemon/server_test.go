@@ -5,10 +5,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -343,4 +345,253 @@ func TestMonitorUnresolvedExitsWhenEmptyAndClearsStartupUnresolved(t *testing.T)
 			t.Fatalf("durable state retained cleared unresolved group: %+v", got)
 		}
 	})
+}
+
+func TestConcurrentStartAndFollowDuringSlowRestart(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		nextPID   atomic.Int32
+		slowFirst = &daemonStopDisconnectChild{
+			pid:      10001,
+			done:     make(chan struct{}),
+			termSent: make(chan struct{}),
+		}
+		slowLaunches atomic.Int32
+	)
+	nextPID.Store(10001)
+
+	supervisor, err := app.New(app.Options{
+		StopGrace: 5 * time.Second,
+		StartProcess: func(spec process.Spec) (app.Child, error) {
+			if spec.Argv[0] == "slow" && slowLaunches.Add(1) == 1 {
+				return slowFirst, nil
+			}
+			return &daemonTestChild{
+				pid:  int(nextPID.Add(1)),
+				done: make(chan struct{}),
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := testServer(t, Config{Supervisor: supervisor, StopGrace: 5 * time.Second})
+	client, err := Dial(context.Background(), server.Paths().Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, err := client.Start(context.Background(), protocol.StartRequest{
+		Name: "slow", Root: root, Cwd: root, Argv: []string{"slow"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	restartClient, err := Dial(context.Background(), server.Paths().Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restartClient.Close()
+
+	type restartResult struct {
+		proc app.Process
+		err  error
+	}
+	restartDone := make(chan restartResult, 1)
+	go func() {
+		proc, err := restartClient.Restart(context.Background(), protocol.RestartRequest{
+			Name: "slow", Root: root, Cwd: root,
+		})
+		restartDone <- restartResult{proc: proc, err: err}
+	}()
+
+	// Wait until Restart has sent SIGTERM and is actively blocked in stop_grace.
+	select {
+	case <-slowFirst.termSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow restart to enter stop_grace")
+	}
+
+	// Start on an unrelated process must complete promptly without waiting for stop_grace.
+	startCtx, cancelStart := context.WithTimeout(context.Background(), time.Second)
+	defer cancelStart()
+	started, err := client.Start(startCtx, protocol.StartRequest{
+		Name: "fast", Root: root, Cwd: root, Argv: []string{"fast"},
+	})
+	if err != nil {
+		t.Fatalf("concurrent Start during slow Restart failed: %v", err)
+	}
+	if started.Name != "fast" {
+		t.Fatalf("started process name = %q, want fast", started.Name)
+	}
+
+	// Follow on the unrelated process must also attach promptly while Restart is still blocked.
+	followCtx, cancelFollow := context.WithTimeout(context.Background(), time.Second)
+	defer cancelFollow()
+	follower, err := client.Follow(followCtx, protocol.NewFollowRequest("fast", root))
+	if err != nil {
+		t.Fatalf("concurrent Follow during slow Restart failed: %v", err)
+	}
+	if err := follower.Close(); err != nil {
+		t.Fatalf("close follower: %v", err)
+	}
+
+	// Confirm the slow Restart was genuinely still blocked throughout Start and Follow.
+	select {
+	case res := <-restartDone:
+		t.Fatalf("slow Restart finished early (%#v); concurrency was not exercised", res)
+	default:
+	}
+
+	// Unblock the slow child so Restart finishes immediately.
+	_ = slowFirst.Signal(syscall.SIGKILL)
+	select {
+	case res := <-restartDone:
+		if res.err != nil {
+			t.Fatalf("slow Restart failed: %v", res.err)
+		}
+		if res.proc.PID == slowFirst.PID() {
+			t.Fatalf("restarted PID = %d, want new child PID", res.proc.PID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow Restart to complete after unblock")
+	}
+}
+
+func TestShutdownRacingStartAndRestartLeavesNoOrphans(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for iter := range 5 {
+		t.Run(fmt.Sprintf("iter-%d", iter), func(t *testing.T) {
+			var (
+				spawnMu sync.Mutex
+				spawned []app.Child
+				nextPID atomic.Int32
+			)
+			nextPID.Store(20000)
+
+			supervisor, err := app.New(app.Options{
+				StopGrace: 40 * time.Millisecond,
+				StartProcess: func(spec process.Spec) (app.Child, error) {
+					var child app.Child
+					if spec.Argv[0] == "existing" {
+						child = &daemonStopDisconnectChild{
+							pid:      int(nextPID.Add(1)),
+							done:     make(chan struct{}),
+							termSent: make(chan struct{}),
+						}
+					} else {
+						child = &daemonTestChild{
+							pid:  int(nextPID.Add(1)),
+							done: make(chan struct{}),
+						}
+					}
+					spawnMu.Lock()
+					spawned = append(spawned, child)
+					spawnMu.Unlock()
+					return child, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := testServer(t, Config{Supervisor: supervisor, StopGrace: 40 * time.Millisecond})
+
+			setupClient, err := Dial(context.Background(), server.Paths().Socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := setupClient.Start(context.Background(), protocol.StartRequest{
+				Name: "existing", Root: root, Cwd: root, Argv: []string{"existing"},
+			}); err != nil {
+				_ = setupClient.Close()
+				t.Fatal(err)
+			}
+			_ = setupClient.Close()
+
+			const workers = 4
+			clients := make([]*Client, workers+1)
+			for i := range clients {
+				c, err := Dial(context.Background(), server.Paths().Socket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				clients[i] = c
+				defer c.Close()
+			}
+
+			startGate := make(chan struct{})
+			var wg sync.WaitGroup
+
+			// Concurrent Restart on existing process.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				_, _ = clients[0].Restart(context.Background(), protocol.RestartRequest{
+					Name: "existing", Root: root, Cwd: root,
+				})
+			}()
+
+			// Concurrent Start calls on distinct processes.
+			for i := range workers {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-startGate
+					name := fmt.Sprintf("worker-%d", idx)
+					_, _ = clients[idx+1].Start(context.Background(), protocol.StartRequest{
+						Name: name, Root: root, Cwd: root, Argv: []string{name},
+					})
+				}(i)
+			}
+
+			// Concurrent forced Shutdown.
+			shutdownErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				shutdownErrCh <- server.Shutdown(context.Background(), true)
+			}()
+
+			close(startGate)
+			wg.Wait()
+
+			if err := <-shutdownErrCh; err != nil {
+				t.Fatalf("Shutdown failed: %v", err)
+			}
+			if err := server.Wait(); err != nil {
+				t.Fatalf("server.Wait failed: %v", err)
+			}
+
+			spawnMu.Lock()
+			defer spawnMu.Unlock()
+			for i, child := range spawned {
+				select {
+				case <-child.Done():
+				default:
+					t.Fatalf("spawned child #%d (pid=%d) was left running after Shutdown", i, child.PID())
+				}
+			}
+		})
+	}
 }
