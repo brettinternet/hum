@@ -16,17 +16,21 @@ func TestToolsListBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(encoded) > 40_000 {
-		t.Errorf("result.tools is %d bytes, budget 40000", len(encoded))
+	if len(encoded) > 28_000 {
+		t.Errorf("result.tools is %d bytes, budget 28000", len(encoded))
 	}
 
 	withoutOutputs := make([]toolDefinition, len(tools))
 	for i, tool := range tools {
+		if tool.Annotations == nil {
+			t.Errorf("%s missing annotations", tool.Name)
+		}
 		if utf8.RuneCountInString(tool.Description) > 300 || strings.TrimSpace(tool.Description) == "" {
 			t.Errorf("%s description is %d characters (budget 300, nonempty)", tool.Name, utf8.RuneCountInString(tool.Description))
 		}
 		checkInputDescriptions(t, tool.Name+".inputSchema", tool.InputSchema)
 		checkOutputDescriptions(t, tool.Name+".outputSchema", tool.OutputSchema)
+		checkLocalRefsOnly(t, tool.Name+".outputSchema", tool.OutputSchema)
 		withoutOutputs[i] = tool
 		withoutOutputs[i].OutputSchema = nil
 	}
@@ -69,6 +73,23 @@ func checkOutputDescriptions(t *testing.T, path string, node any) {
 	case []any:
 		for _, child := range value {
 			checkOutputDescriptions(t, path, child)
+		}
+	}
+}
+
+func checkLocalRefsOnly(t *testing.T, path string, node any) {
+	t.Helper()
+	switch value := node.(type) {
+	case map[string]any:
+		if ref, ok := value["$ref"].(string); ok && !strings.HasPrefix(ref, "#/$defs/") {
+			t.Errorf("%s has non-local $ref %q", path, ref)
+		}
+		for key, child := range value {
+			checkLocalRefsOnly(t, path+"."+key, child)
+		}
+	case []any:
+		for _, child := range value {
+			checkLocalRefsOnly(t, path, child)
 		}
 	}
 }

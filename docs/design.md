@@ -1001,7 +1001,11 @@ Scope and arguments:
   addresses retained ad-hoc sessions.
 - `up` is project-only. `list` with `all: true` is project-only and includes global records.
 - Each tool rejects fields outside its closed input schema before project resolution or daemon
-  contact. `tools/list` descriptions are brief; output schemas contain no prose.
+  contact. `tools/list` descriptions are brief, output schemas contain no prose, and every tool
+  declares MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`)
+  distinguishing read-only inspection (`list`, `status`, `logs`, `events`, `wait`), idempotent
+  launch (`start`, `up`), non-idempotent restart (`restart`), idempotent stop/removal (`stop`,
+  `down`, `remove`), and non-idempotent signal/input delivery (`signal`, `input`).
 - `start`, `up`, `restart`, and `list` accept optional `manifest`. A relative path resolves from
   `project_root`; an absolute one must stay inside it. It loads exactly that file; omitted, the
   usual default order applies. `manifest` is rejected (`invalid_request`) by `down`, `status`,

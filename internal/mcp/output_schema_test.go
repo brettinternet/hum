@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,10 +16,43 @@ import (
 // checkOutputSchema checks the JSON Schema keywords used by hum's output
 // schemas, against JSON values (rather than Go struct representations).
 func checkOutputSchema(schema map[string]any, value any, path string) error {
+	return checkOutputSchemaWithRoot(schema, schema, value, path, map[string]bool{})
+}
+
+func resolveSchemaRef(root map[string]any, ref string) (map[string]any, error) {
+	const prefix = "#/$defs/"
+	if !strings.HasPrefix(ref, prefix) {
+		return nil, fmt.Errorf("unsupported $ref %q", ref)
+	}
+	name := strings.TrimPrefix(ref, prefix)
+	defs, ok := root["$defs"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unresolved $ref %q: missing $defs", ref)
+	}
+	target, ok := defs[name].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unresolved $ref %q", ref)
+	}
+	return target, nil
+}
+
+func checkOutputSchemaWithRoot(root, schema map[string]any, value any, path string, seenRefs map[string]bool) error {
+	if ref, ok := schema["$ref"].(string); ok {
+		if seenRefs[ref] {
+			return fmt.Errorf("%s: cyclic $ref %q", path, ref)
+		}
+		target, err := resolveSchemaRef(root, ref)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		seenRefs[ref] = true
+		defer delete(seenRefs, ref)
+		return checkOutputSchemaWithRoot(root, target, value, path, seenRefs)
+	}
 	if choices, ok := schema["oneOf"].([]any); ok {
 		matches := 0
 		for _, choice := range choices {
-			if checkOutputSchema(choice.(map[string]any), value, path) == nil {
+			if checkOutputSchemaWithRoot(root, choice.(map[string]any), value, path, seenRefs) == nil {
 				matches++
 			}
 		}
@@ -45,7 +79,7 @@ func checkOutputSchema(schema map[string]any, value any, path string) error {
 				variant[key] = field
 			}
 			variant["type"] = alternative
-			if checkOutputSchema(variant, value, path) == nil {
+			if checkOutputSchemaWithRoot(root, variant, value, path, seenRefs) == nil {
 				return nil
 			}
 		}
@@ -61,7 +95,7 @@ func checkOutputSchema(schema map[string]any, value any, path string) error {
 		if !ok {
 			return fmt.Errorf("%s: expected object, got %T", path, value)
 		}
-		properties, _ := schema["properties"].(map[string]any)
+		properties, hasProperties := schema["properties"].(map[string]any)
 		if required, ok := schema["required"].([]any); ok {
 			for _, field := range required {
 				if _, present := object[field.(string)]; !present {
@@ -72,12 +106,12 @@ func checkOutputSchema(schema map[string]any, value any, path string) error {
 		for key, child := range object {
 			property, defined := properties[key]
 			if !defined {
-				if schema["additionalProperties"] == false {
+				if schema["additionalProperties"] == false || hasProperties {
 					return fmt.Errorf("%s: unexpected property %s", path, key)
 				}
 				continue
 			}
-			if err := checkOutputSchema(property.(map[string]any), child, path+"."+key); err != nil {
+			if err := checkOutputSchemaWithRoot(root, property.(map[string]any), child, path+"."+key, seenRefs); err != nil {
 				return err
 			}
 		}
@@ -88,7 +122,7 @@ func checkOutputSchema(schema map[string]any, value any, path string) error {
 		}
 		if itemSchema, ok := schema["items"].(map[string]any); ok {
 			for index, item := range items {
-				if err := checkOutputSchema(itemSchema, item, fmt.Sprintf("%s[%d]", path, index)); err != nil {
+				if err := checkOutputSchemaWithRoot(root, itemSchema, item, fmt.Sprintf("%s[%d]", path, index), seenRefs); err != nil {
 					return err
 				}
 			}
@@ -123,6 +157,35 @@ func checkOutputSchema(schema map[string]any, value any, path string) error {
 func TestOutputSchemaCheckerRejectsUnknownType(t *testing.T) {
 	if err := checkOutputSchema(map[string]any{"type": "strng"}, "value", "test"); err == nil {
 		t.Fatal("checker accepted an unsupported schema type")
+	}
+}
+
+func TestOutputSchemaCheckerResolvesLocalRefs(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"$defs": map[string]any{
+			"item": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"name": map[string]any{"type": "string"}},
+				"required":   []any{"name"},
+			},
+		},
+		"properties": map[string]any{
+			"item": map[string]any{"$ref": "#/$defs/item"},
+		},
+		"required": []any{"item"},
+	}
+	if err := checkOutputSchema(schema, map[string]any{"item": map[string]any{"name": "api"}}, "root"); err != nil {
+		t.Fatalf("valid $ref rejected: %v", err)
+	}
+	if err := checkOutputSchema(schema, map[string]any{"item": map[string]any{"name": 123}}, "root"); err == nil {
+		t.Fatal("invalid value behind $ref accepted")
+	}
+	if err := checkOutputSchema(map[string]any{"$ref": "#/$defs/missing"}, "x", "root"); err == nil {
+		t.Fatal("missing local $ref accepted")
+	}
+	if err := checkOutputSchema(map[string]any{"$ref": "https://example.com/schema.json"}, "x", "root"); err == nil {
+		t.Fatal("external $ref accepted")
 	}
 }
 

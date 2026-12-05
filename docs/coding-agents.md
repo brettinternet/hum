@@ -131,7 +131,8 @@ This searches every scope; `scope: "global"` and explicit `all: false` cannot be
 Matching Hum groups include their filtered listener snapshot. Incomplete groups are listed separately so a
 negative result is not mistaken for a complete search; foreign processes are never identified or reported.
 
-Full argument, result, and error semantics: [MCP adapter](design.md#mcp-adapter).
+Full argument, result, error, and MCP tool annotation (`readOnlyHint`, `destructiveHint`,
+`idempotentHint`, `openWorldHint`) semantics: [MCP adapter](design.md#mcp-adapter).
 
 ## Workflows
 
