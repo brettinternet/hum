@@ -8,38 +8,122 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  should-run:
+    name: Check for new commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+
+    steps:
+      - name: Check if main changed since last successful stress run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last_sha="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow stress.yaml --branch main --status success --limit 1 --json headSha --jq '.[0].headSha // empty')"
+          if [ "$last_sha" = "$GITHUB_SHA" ]; then
+            echo "Skipping scheduled stress run: already passed for $GITHUB_SHA"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   linux:
     name: Go stress (Linux)
+    needs: should-run
+    if: ${{ needs.should-run.outputs.run == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install mise
         uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
+        with:
+          install_args: go task
+
+      - name: Resolve Go cache settings
+        id: go-cache
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "modules=$(go env GOMODCACHE)"
+            echo "version=$(go env GOVERSION)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
 
       - name: Run stress tests
         run: task stress
 
   macos:
     name: Go stress (macOS)
+    needs: should-run
+    if: ${{ needs.should-run.outputs.run == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install mise
         uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
+        with:
+          install_args: go task
+
+      - name: Resolve Go cache settings
+        id: go-cache
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "modules=$(go env GOMODCACHE)"
+            echo "version=$(go env GOVERSION)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
 
       - name: Run stress tests
         run: task stress

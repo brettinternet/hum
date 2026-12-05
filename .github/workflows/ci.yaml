@@ -4,8 +4,14 @@ name: CI
 on:
   push:
     branches: [main, 'windows/**']
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'backlog/**'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'backlog/**'
 
 permissions:
   contents: read
@@ -20,6 +26,7 @@ env:
 jobs:
   test-linux:
     name: Go CI (Linux)
+    if: ${{ !startsWith(github.ref, 'refs/heads/windows/') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -31,6 +38,8 @@ jobs:
 
       - name: Install mise
         uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
+        with:
+          install_args: go task betterleaks staticcheck git-cliff go:golang.org/x/vuln/cmd/govulncheck
 
       - name: Resolve Go cache settings
         id: go-cache
@@ -41,18 +50,71 @@ jobs:
             echo "version=$(go env GOVERSION)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: |
-            ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
+            ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
 
       - name: Run CI
-        run: task security check test smoke
+        run: |
+          task security check race smoke
+          go test -bench=. -benchtime=1x -run=^$ ./...
+          sh scripts/install_test.sh
+
+  test-macos:
+    name: Go CI (macOS)
+    if: ${{ !startsWith(github.ref, 'refs/heads/windows/') }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install mise
+        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
+        with:
+          install_args: go task
+
+      - name: Resolve Go cache settings
+        id: go-cache
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "modules=$(go env GOMODCACHE)"
+            echo "version=$(go env GOVERSION)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
+
+      - name: Run CI
+        run: task race smoke
 
   test-windows:
     name: Go CI (Windows)
@@ -62,7 +124,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Install mise
@@ -77,123 +138,21 @@ jobs:
           "modules=$(go env GOMODCACHE)" >> $env:GITHUB_OUTPUT
           "version=$(go env GOVERSION)" >> $env:GITHUB_OUTPUT
 
-      - name: Restore Go caches
+      - name: Restore Go module cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
-          path: |
-            ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
+          path: ${{ steps.go-cache.outputs.modules }}
+          key: ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
+            ${{ runner.os }}-gomod-${{ steps.go-cache.outputs.version }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache.outputs.build }}
+          key: ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-gobuild-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
 
       - name: Run Windows tests
         run: task windows:test
-
-  race-linux:
-    name: Go race (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install mise
-        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
-
-      - name: Resolve Go cache settings
-        id: go-cache
-        run: |
-          {
-            echo "build=$(go env GOCACHE)"
-            echo "modules=$(go env GOMODCACHE)"
-            echo "version=$(go env GOVERSION)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Go caches
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
-
-      - name: Run race tests
-        run: task race
-
-  test-macos:
-    name: Go CI (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install mise
-        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
-
-      - name: Resolve Go cache settings
-        id: go-cache
-        run: |
-          {
-            echo "build=$(go env GOCACHE)"
-            echo "modules=$(go env GOMODCACHE)"
-            echo "version=$(go env GOVERSION)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Go caches
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
-
-      - name: Run CI
-        run: task security check test smoke
-
-  race-macos:
-    name: Go race (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install mise
-        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5
-
-      - name: Resolve Go cache settings
-        id: go-cache
-        run: |
-          {
-            echo "build=$(go env GOCACHE)"
-            echo "modules=$(go env GOMODCACHE)"
-            echo "version=$(go env GOVERSION)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Go caches
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ steps.go-cache.outputs.build }}
-            ${{ steps.go-cache.outputs.modules }}
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-${{ hashFiles('go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-${{ github.job }}-${{ steps.go-cache.outputs.version }}-
-
-      - name: Run race tests
-        run: task race
