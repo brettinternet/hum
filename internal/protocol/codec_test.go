@@ -93,7 +93,7 @@ func TestProtocolRoundTripAllFields(t *testing.T) {
 	}
 	requireEveryFieldPopulated(t, requests, nil)
 
-	process := Process{Name: "process", SessionID: "session-1", Source: "manifest", Scope: ScopeProject, Root: "/project", TTY: true, PID: 41, PGID: 42, Cwd: "/work", Argv: []string{"tool"}, Start: stamp, LaunchCursor: cursor, NextCursor: &next, State: StateExited, Exit: &Exit{Code: -1, Time: stamp, Error: "failed", Signal: &SignalInfo{Name: "SIGTERM", Number: 15}}, ExitCode: -1, ExitedAt: stamp, RestartCount: 2, Followers: 3, Restart: RestartOnFailure, StopGrace: stopGrace, StopGraceInherited: true, Relaunches: 4, EnvironmentChanged: true, NextLaunchAt: &stamp, Readiness: &Readiness{Method: "exec", Target: "http://127.0.0.1:1", Argv: []string{"probe", "ready"}, Interval: 250 * time.Millisecond, State: ReadinessReady, Cursor: &cursor, Time: stamp, Match: "ready", Diagnostic: "status 1"}, Ports: &PortInspection{State: "partial", Listeners: []PortEndpoint{{Transport: "tcp", Address: "127.0.0.1", Port: 8080, PIDs: []int{41, 42}}}, Diagnostic: "one member disappeared"}}
+	process := Process{Name: "process", SessionID: "session-1", Source: "manifest", Scope: ScopeProject, Root: "/project", TTY: true, PID: 41, PGID: 42, Cwd: "/work", Argv: []string{"tool"}, Start: stamp, LaunchCursor: cursor, NextCursor: &next, State: StateExited, Exit: &Exit{Code: -1, Time: stamp, Error: "failed", Signal: &SignalInfo{Name: "SIGTERM", Number: 15}}, ExitCode: -1, ExitedAt: stamp, RestartCount: 2, Followers: 3, Restart: RestartOnFailure, StopGrace: stopGrace, StopGraceInherited: true, Relaunches: 4, EnvironmentChanged: true, NextLaunchAt: &stamp, Readiness: &Readiness{Method: "exec", Target: "http://127.0.0.1:1", Argv: []string{"probe", "ready"}, Interval: 250 * time.Millisecond, State: ReadinessReady, Cursor: &cursor, Time: stamp, Match: "ready", Diagnostic: "status 1"}, Ports: &PortInspection{State: "partial", Listeners: []PortEndpoint{{Transport: "tcp", Address: "127.0.0.1", Port: 8080, PIDs: []int{41, 42}}}, Diagnostic: "one member disappeared"}, Probe: &ReadinessProbe{OK: true, Diagnostic: "status 503", CheckedAt: stamp}}
 	entries := []OutputEntry{{Cursor: cursor, Stream: StreamStdout, Time: stamp, Text: "output"}}
 	wireError := NewWireError(ErrorInvalidRequest, "bad", map[string]any{"client": 18, "daemon": 19})
 	responses := []any{
@@ -149,7 +149,7 @@ func TestProtocolRoundTripAllFields(t *testing.T) {
 	}
 	// Typed responses carry Error only on failure, which ErrorResponse covers.
 	requireEveryFieldPopulated(t, responses, map[string]bool{"Error": true, "ErrorResponse.OK": true})
-	requireEveryFieldPopulated(t, []any{process, *process.Exit, *process.Exit.Signal, *process.Readiness, entries[0], *wireError}, nil)
+	requireEveryFieldPopulated(t, []any{process, *process.Exit, *process.Exit.Signal, *process.Readiness, *process.Probe, entries[0], *wireError}, nil)
 }
 
 // requireEveryFieldPopulated fails when an exported, JSON-visible field of a

@@ -58,7 +58,7 @@ Command-specific meanings are in [design.md](design.md).
 | Manifest creation | `init` | `schema_version`, `path`, `outcome`, `next_command`, `candidates` |
 | Aggregate snapshot | `list`, aggregate `status` | `schema_version`, `processes`; `warnings` optional |
 | Port lookup | `list --port PORT` | `schema_version`, `processes`; `incomplete` and `warnings` optional |
-| Single-process snapshot | named `status` | `schema_version`, `name`, `session_id`, `scope`, `tty`, `pid`, `pgid`, `cwd`, `argv`, `started_at`, `state`, `exit_status`, `restart_count`, `followers`, `restart`, `relaunches`, `stop_grace`, `stop_grace_inherited`, `next_cursor`; `ports` on running snapshots only |
+| Single-process snapshot | named `status` | `schema_version`, `name`, `session_id`, `scope`, `tty`, `pid`, `pgid`, `cwd`, `argv`, `started_at`, `state`, `exit_status`, `restart_count`, `followers`, `restart`, `relaunches`, `stop_grace`, `stop_grace_inherited`, `next_cursor`; `ports` on running snapshots only; `probe` on running `http`/`tcp` snapshots only |
 | Detached launch | detached `run` | `schema_version`, `name`, `session_id`, `pid`, `cursor`; launch metadata optional when unavailable |
 | Launch/restart record | `start`, `up`, `restart` | `schema_version`, `name`, `session_id`, `outcome`, `restart`, `relaunches`; other fields depend on the outcome |
 | Stop/remove/down record | `stop`, `remove`, `down` | `schema_version`, `name`, `status`; `process` and `message` optional |
@@ -116,6 +116,12 @@ complete lookup. Both fields are additive and keep `schema_version: 1`. Plain li
 never inspect sockets. See [design.md](design.md#port-observation) for scope, deadlines, and snapshot
 limitations. On Windows, `pids` contains only the API's verified binding owner, not every inherited holder;
 inspection is always `partial` with a diagnostic, including empty results.
+
+Named `status` also performs one bounded, on-demand HTTP or TCP readiness probe for running processes with
+declared `http` or `tcp` readiness, sharing the 2s observation deadline with `ports`. The additive `probe`
+object has boolean `ok`, RFC 3339 `checked_at`, and optional `diagnostic` (omitted when `ok` is true). It
+never mutates stored readiness state and is omitted for non-running processes, launch-change races, `exec`,
+`match`, `exit`, `list`, and aggregate `status`.
 
 Streams: `type` is a lifecycle outcome or `output` (`session_id`, `entries` and cursor metadata),
 `exit` (`session_id`, `cursor`, `exit`), `warning` (`warnings`), or `error` (`error`). Records arrive

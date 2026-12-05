@@ -1204,6 +1204,14 @@ const (
 	ReadinessTimedOut          = "timed_out"
 )
 
+// ReadinessProbe is the result of one on-demand network readiness probe
+// performed during named status inspection.
+type ReadinessProbe struct {
+	OK         bool      `json:"ok"`
+	Diagnostic string    `json:"diagnostic,omitempty"`
+	CheckedAt  time.Time `json:"checked_at"`
+}
+
 // Process is the response-safe process snapshot. It deliberately has no Env
 // field; the environment supplied by StartRequest is never echoed. NextCursor
 // is the next output cursor to be assigned, unlike OutputResult.Next, which is
@@ -1235,6 +1243,7 @@ type Process struct {
 	NextLaunchAt       *time.Time      `json:"next_launch_at,omitempty"`
 	Readiness          *Readiness      `json:"readiness,omitempty"`
 	Ports              *PortInspection `json:"ports,omitempty"`
+	Probe              *ReadinessProbe `json:"probe,omitempty"`
 	// EnvironmentChanged is set only on a get response whose request carried
 	// an env_fingerprint different from the one the record launched with.
 	EnvironmentChanged bool `json:"environment_changed,omitempty"`

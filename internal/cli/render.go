@@ -722,6 +722,21 @@ func renderStatusHumanWithPolicy(w io.Writer, process app.Process, colors colorP
 			return err
 		}
 	}
+	if status.Probe != nil {
+		if status.Probe.OK {
+			if _, err := fmt.Fprintf(w, "probe: %s\n", colors.apply(ansiGreen, "ok")); err != nil {
+				return err
+			}
+		} else {
+			detail := manifestProgressText(status.Probe.Diagnostic)
+			if detail == "" {
+				detail = "failed"
+			}
+			if _, err := fmt.Fprintf(w, "probe: %s\n", colors.apply(ansiRed, detail)); err != nil {
+				return err
+			}
+		}
+	}
 	if status.ExitStatus != nil {
 		if _, err := fmt.Fprintf(w, "exit_status: %d\n", *status.ExitStatus); err != nil {
 			return err

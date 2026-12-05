@@ -114,8 +114,13 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		"listeners":  map[string]any{"type": "array", "items": portEndpoint},
 		"diagnostic": strType,
 	}, "state", "listeners")
+	probe := outputObjectSchema(map[string]any{
+		"ok":         boolType,
+		"diagnostic": strType,
+		"checked_at": strType,
+	}, "ok", "checked_at")
 	processRequired := []string{"name", "session_id", "source", "scope", "tty", "cwd", "argv", "state", "launch_cursor", "followers", "restart", "relaunches", "stop_grace", "stop_grace_inherited"}
-	makeProcessSchema := func(warningsSchema map[string]any, withPorts bool) map[string]any {
+	makeProcessSchema := func(warningsSchema map[string]any, withStatusObservation bool) map[string]any {
 		props := map[string]any{
 			"name": strType, "session_id": strType, "source": strType,
 			"scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}}, "project_root": strType,
@@ -135,8 +140,9 @@ func (s *Server) toolDefinitions() []toolDefinition {
 			"readiness":            readiness,
 			"warnings":             warningsSchema,
 		}
-		if withPorts {
+		if withStatusObservation {
 			props["ports"] = ports
+			props["probe"] = probe
 		}
 		return outputObjectSchema(props, processRequired...)
 	}
@@ -321,7 +327,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		{Name: "up", Description: "Start declared processes with after deps and wait until ready.", Annotations: idempotentStart, InputSchema: upSchema, OutputSchema: upOutput},
 		{Name: "down", Description: "Stop every session, dependents first.", Annotations: destructiveIdempotent, InputSchema: objectSchema(map[string]any{"project_root": root}, "project_root"), OutputSchema: collectionResults(stop)},
 		{Name: "list", Description: "List sessions, or find Hum TCP listeners on a port.", Annotations: readOnly, InputSchema: listSchema, OutputSchema: portLookupOutput},
-		{Name: "status", Description: "Show one session's state and TCP listeners.", Annotations: readOnly, InputSchema: objectSchema(map[string]any{"project_root": root, "name": nameExisting}, "project_root", "name"), OutputSchema: statusProcess},
+		{Name: "status", Description: "Show one session's state, TCP listeners, and HTTP/TCP probe.", Annotations: readOnly, InputSchema: objectSchema(map[string]any{"project_root": root, "name": nameExisting}, "project_root", "name"), OutputSchema: statusProcess},
 		{Name: "logs", Description: "Read bounded output by stream, cursor, time, tail, or regex.", Annotations: readOnly, InputSchema: logsSchema, OutputSchema: output},
 		{Name: "wait", Description: "Wait for output match or process exit, up to timeout_ms.", Annotations: readOnly, InputSchema: waitInputSchema, OutputSchema: wait},
 		{Name: "input", Description: "Send exact text or base64 bytes once to a running TTY.", Annotations: destructiveNonIdempotent, InputSchema: inputSchema, OutputSchema: inputResult},

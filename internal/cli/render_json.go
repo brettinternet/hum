@@ -92,6 +92,7 @@ type statusJSON struct {
 	NextLaunchAt        *time.Time                `json:"next_launch_at,omitempty"`
 	NextCursor          protocol.Cursor           `json:"next_cursor"`
 	Ports               *protocol.PortInspection  `json:"ports,omitempty"`
+	Probe               *protocol.ReadinessProbe  `json:"probe,omitempty"`
 	Warnings            []protocol.StartupWarning `json:"warnings,omitempty"`
 }
 
@@ -136,6 +137,7 @@ func statusJSONFor(process app.Process) statusJSON {
 		}
 	}
 	result.Ports = portInspectionJSON(process)
+	result.Probe = readinessProbeJSON(process)
 	return result
 }
 
@@ -326,6 +328,17 @@ func portInspectionJSON(process app.Process) *protocol.PortInspection {
 		inspection.Listeners = append(inspection.Listeners, protocol.PortEndpoint{Transport: endpoint.Transport, Address: endpoint.Address, Port: endpoint.Port, PIDs: append([]int(nil), endpoint.PIDs...)})
 	}
 	return inspection
+}
+
+func readinessProbeJSON(process app.Process) *protocol.ReadinessProbe {
+	if process.Probe == nil {
+		return nil
+	}
+	return &protocol.ReadinessProbe{
+		OK:         process.Probe.OK,
+		Diagnostic: process.Probe.Diagnostic,
+		CheckedAt:  process.Probe.CheckedAt,
+	}
 }
 
 func outputJSON(result output.ReadResult) protocol.OutputResult {

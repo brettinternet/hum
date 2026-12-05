@@ -615,3 +615,104 @@ func statusWaitForCursor(t *testing.T, server *daemon.Server, cwd, name string, 
 	t.Fatalf("process %q did not reach cursor %d: last=%#v err=%v", name, want, last, lastErr)
 	return last
 }
+
+func TestRenderStatusProbe(t *testing.T) {
+	checkedAt := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+
+	t.Run("passing probe human and JSON", func(t *testing.T) {
+		process := app.Process{
+			Name: "api", SessionID: "s1", Scope: app.ScopeProject, State: app.StateRunning,
+			Readiness: &app.Readiness{Method: "http", Target: "http://127.0.0.1:4000/health", State: app.ReadinessReady},
+			Probe:     &app.ReadinessProbe{OK: true, CheckedAt: checkedAt},
+		}
+		var plain strings.Builder
+		if err := renderStatusHumanWithPolicy(&plain, process, colorPolicy{}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plain.String(), "\nprobe: ok\n") {
+			t.Fatalf("plain human status missing compact probe line:\n%s", plain.String())
+		}
+		if strings.Contains(plain.String(), "(now)") {
+			t.Fatalf("human status must not include (now) suffix:\n%s", plain.String())
+		}
+		var colored strings.Builder
+		if err := renderStatusHumanWithPolicy(&colored, process, colorPolicy{enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(colored.String(), "\nprobe: "+string(ansiGreen)+"ok"+string(ansiReset)+"\n") {
+			t.Fatalf("colored human status missing green probe ok:\n%s", colored.String())
+		}
+
+		encoded, err := json.Marshal(statusJSONFor(process))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(encoded, &payload); err != nil {
+			t.Fatal(err)
+		}
+		probe, ok := payload["probe"].(map[string]any)
+		if !ok {
+			t.Fatalf("status JSON missing probe object: %s", encoded)
+		}
+		if probe["ok"] != true || probe["checked_at"] != "2026-12-05T18:00:00Z" {
+			t.Fatalf("probe JSON = %#v, want ok=true checked_at=2026-12-05T18:00:00Z", probe)
+		}
+		if _, hasDiag := probe["diagnostic"]; hasDiag {
+			t.Fatalf("passing probe JSON must omit diagnostic: %#v", probe)
+		}
+	})
+
+	t.Run("failing probe human and JSON", func(t *testing.T) {
+		process := app.Process{
+			Name: "api", SessionID: "s1", Scope: app.ScopeProject, State: app.StateRunning,
+			Readiness: &app.Readiness{Method: "http", Target: "http://127.0.0.1:4000/health", State: app.ReadinessReady},
+			Probe:     &app.ReadinessProbe{OK: false, Diagnostic: "status 503: PendingMigrationError", CheckedAt: checkedAt},
+		}
+		var colored strings.Builder
+		if err := renderStatusHumanWithPolicy(&colored, process, colorPolicy{enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(colored.String(), "\nprobe: "+string(ansiRed)+"status 503: PendingMigrationError"+string(ansiReset)+"\n") {
+			t.Fatalf("colored human status missing red probe diagnostic:\n%s", colored.String())
+		}
+
+		encoded, err := json.Marshal(statusJSONFor(process))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(encoded, &payload); err != nil {
+			t.Fatal(err)
+		}
+		probe, ok := payload["probe"].(map[string]any)
+		if !ok {
+			t.Fatalf("status JSON missing probe object: %s", encoded)
+		}
+		if probe["ok"] != false || probe["diagnostic"] != "status 503: PendingMigrationError" || probe["checked_at"] != "2026-12-05T18:00:00Z" {
+			t.Fatalf("failing probe JSON = %#v", probe)
+		}
+	})
+
+	t.Run("omitted when probe is nil", func(t *testing.T) {
+		process := app.Process{Name: "api", SessionID: "s1", Scope: app.ScopeProject, State: app.StateRunning}
+		var plain strings.Builder
+		if err := renderStatusHumanWithPolicy(&plain, process, colorPolicy{}); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(plain.String(), "probe:") {
+			t.Fatalf("human status printed probe when nil:\n%s", plain.String())
+		}
+		encoded, err := json.Marshal(statusJSONFor(process))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(encoded, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := payload["probe"]; exists {
+			t.Fatalf("status JSON included probe when nil: %s", encoded)
+		}
+	})
+}

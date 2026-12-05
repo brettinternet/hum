@@ -271,6 +271,9 @@ func mcpProcess(process app.Process) protocol.Process {
 		}
 		result.Ports = inspection
 	}
+	if process.Probe != nil {
+		result.Probe = &protocol.ReadinessProbe{OK: process.Probe.OK, Diagnostic: process.Probe.Diagnostic, CheckedAt: process.Probe.CheckedAt}
+	}
 	return result
 }
 

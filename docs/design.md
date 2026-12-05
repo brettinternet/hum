@@ -38,7 +38,8 @@ Hum deliberately does not provide:
 - port allocation, `$PORT` injection, reverse proxying, or URL inference; read-only listener observation is
   included automatically in named status for running processes;
 - cron scheduling, boot start, or shell-hook autostart;
-- file-watch restarts or liveness/health monitoring;
+- file-watch restarts or background/continuous liveness/health monitoring; named status performs one
+  bounded, on-demand HTTP/TCP readiness probe as observation without mutating stored readiness state;
 - child CPU/RSS sampling or resource limits (wrap argv with platform tools instead; Hum still
   bounds its own retained output and machine-facing operations);
 - log parsing or query languages;
@@ -158,7 +159,7 @@ Human-readable output is the default.
 
 | Command | Default columns | Extra detail |
 | --- | --- | --- |
-| `status` | `NAME`, `STATE`, `PID`, `READINESS`, `RESTART`, `FOLLOWERS`; includes unlaunched declarations | `status NAME`: full single-process detail, readiness configuration, diagnostics, and an automatic TCP listener snapshot for running processes |
+| `status` | `NAME`, `STATE`, `PID`, `READINESS`, `RESTART`, `FOLLOWERS`; includes unlaunched declarations | `status NAME`: full single-process detail, readiness configuration, diagnostics, an automatic TCP listener snapshot, and an on-demand HTTP/TCP readiness probe for running processes |
 | `list` | `NAME`, `STATE`, `PID` | `--full`: source, argv, readiness, followers (when followed), TTY, exit signal, restart details |
 | `up` summary | `NAME`, `RESULT`, `STATE`, `PID` in lexical order | `--full`: readiness matcher or exec method/argv/interval |
 | `doctor` | ordered `PASS`/`WARN`/`FAIL`/`INFO` rows and summary counts | — |
@@ -1032,8 +1033,9 @@ Behavior matches the CLI:
 - In process results, `argv` is null before the first launch and `stop_grace` is in nanoseconds.
   `status` and `list` report `tty` and the same `followers` count. Recorded environments are never
   returned.
-- Named `status` automatically returns the same TCP snapshot as `hum status NAME` for running
-  processes. Aggregate `list` omits the snapshot and never inspects sockets.
+- Named `status` automatically returns the same TCP snapshot and on-demand HTTP/TCP readiness `probe`
+  as `hum status NAME` for running processes. Aggregate `list` omits both and never inspects sockets or
+  probes targets.
 - Only `start` and `up` may create or replace a daemon; without a manifest they cannot start
   unknown names. Ad-hoc definitions from `hum run` disappear when the daemon is replaced. With no
   daemon, `list` reports stopped declarations, `stop` and `down` succeed, and other controls return

@@ -85,7 +85,7 @@ remote absolute `project_root` such as `/srv/app`.
 | --- | --- | --- |
 | `up` | `hum up` | start declarations in `after` order and wait until ready |
 | `start` | `hum start` | start named processes without their prerequisites |
-| `status` | `hum status` | check one process; running status automatically includes TCP listeners |
+| `status` | `hum status` | check one process; running status includes TCP listeners and an on-demand HTTP/TCP readiness probe |
 | `list` | `hum list` | list processes; `all: true` covers every scope; `port: 3000` finds Hum listeners machine-wide |
 | `logs` | `hum logs` | read bounded output |
 | `wait` | `hum wait` | wait for a log match or exit |
@@ -109,7 +109,9 @@ Example call:
 {"name": "logs", "arguments": {"project_root": "/home/me/app", "name": "api", "stream": "stderr", "tail": 50}}
 ```
 
-Named status automatically includes a running process's current TCP listeners:
+Named status automatically includes a running process's current TCP listeners and, when the process
+declares `http` or `tcp` readiness, one bounded on-demand readiness probe (`probe` with `ok`, `checked_at`,
+and optional `diagnostic`) sharing the same 2s observation deadline without mutating stored readiness state:
 
 ```sh
 hum status api --json

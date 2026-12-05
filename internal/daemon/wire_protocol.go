@@ -149,6 +149,9 @@ func appProcessFromProtocol(item protocol.Process) app.Process {
 		}
 		result.Ports = inspection
 	}
+	if item.Probe != nil {
+		result.Probe = &app.ReadinessProbe{OK: item.Probe.OK, Diagnostic: item.Probe.Diagnostic, CheckedAt: item.Probe.CheckedAt}
+	}
 	if item.NextCursor != nil {
 		result.NextCursor = output.Cursor(*item.NextCursor)
 	}
@@ -180,6 +183,9 @@ func protocolProcessFromApp(item app.Process) protocol.Process {
 			inspection.Listeners = append(inspection.Listeners, protocol.PortEndpoint{Transport: endpoint.Transport, Address: endpoint.Address, Port: endpoint.Port, PIDs: append([]int(nil), endpoint.PIDs...)})
 		}
 		result.Ports = inspection
+	}
+	if item.Probe != nil {
+		result.Probe = &protocol.ReadinessProbe{OK: item.Probe.OK, Diagnostic: item.Probe.Diagnostic, CheckedAt: item.Probe.CheckedAt}
 	}
 	if item.Exit != nil {
 		result.Exit = &protocol.Exit{Code: item.Exit.ExitCode, Error: errorString(item.Exit.Err), Time: item.Exit.ExitedAt}
