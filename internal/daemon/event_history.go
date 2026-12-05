@@ -328,13 +328,6 @@ func (h *EventHistory) trimLocked() {
 	}
 }
 
-func (h *EventHistory) ensureDir() error {
-	if err := os.MkdirAll(h.dir, 0700); err != nil {
-		return err
-	}
-	return nil
-}
-
 func historyWriteAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -478,7 +471,7 @@ func (h *EventHistory) AppendBatch(events []protocol.HistoryEvent) ([]protocol.H
 	if emitDiag, err = h.loadLocked(); err != nil {
 		return nil, err
 	}
-	if err = h.ensureDir(); err != nil {
+	if err = os.MkdirAll(h.dir, 0700); err != nil {
 		return nil, err
 	}
 	if h.writerClosed {
