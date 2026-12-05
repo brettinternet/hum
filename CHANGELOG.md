@@ -2,6 +2,30 @@
 
 Notable changes to hum are documented here. This file is generated from conventional commits by [git-cliff](https://git-cliff.org/).
 
+## [v0.21.0](https://github.com/brettinternet/hum/compare/v0.20.1...v0.21.0) - 2026-12-05
+
+### Added
+
+- **status:** Re-run HTTP/TCP readiness probes on demand in named status
+- **cli:** Add --all and --changed bulk restart flags
+- **list:** Mark missing project roots in list --all
+- **cli:** Show uptime for active processes in human list output
+- **mcp:** Add tool annotations and shrink tools/list schema
+
+### Fixed
+
+- **daemon:** Harden event history security, locking, and shutdown
+- **cli:** Complete events process names and reconcile doctor readiness docs
+- **herdr:** Treat descendants as running and forward HUM_BIN_PATH
+- **daemon:** Release shutdownMu across start and restart
+- **process:** Ignore foreign-UID procfs EPERM and cache Linux LookupPort scans
+- **process:** Eliminate steady-state group/job and idle unresolved polling
+- Harden daemon connection lifecycle, Start validation, and installer symlink check
+
+### Changed
+
+- Decompose monolithic app, cli, and mcp source files
+
 ## [v0.20.1](https://github.com/brettinternet/hum/compare/v0.20.0...v0.20.1) - 2026-11-17
 
 ### Fixed
