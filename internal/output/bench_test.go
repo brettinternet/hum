@@ -7,12 +7,13 @@ import (
 )
 
 func BenchmarkAppend(b *testing.B) {
-	const retention = 128
+	text := "benchmark output line with a stable payload\n"
+	entryCharge := retainedEntryCharge(len(text))
+	retention := 2 * entryCharge
 	r, err := newRing(Limits{RetainedBytes: retention, DefaultReadEntries: 1, DefaultReadBytes: retention})
 	if err != nil {
 		b.Fatal(err)
 	}
-	text := "benchmark output line with a stable payload\n"
 	at := time.Unix(0, 0)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(text)))
@@ -24,7 +25,7 @@ func BenchmarkAppend(b *testing.B) {
 	}
 	b.StopTimer()
 
-	entryBound := retention / len(text)
+	entryBound := retention / entryCharge
 	if r.bytes > retention {
 		b.Fatalf("benchmark retained %d bytes, want <= %d", r.bytes, retention)
 	}
@@ -67,13 +68,15 @@ func BenchmarkReadTailLarge(b *testing.B) {
 	const (
 		source = 4096
 		tail   = source / 2
+		text   = "x"
 	)
-	r, err := newRing(Limits{RetainedBytes: source, DefaultReadEntries: 100, DefaultReadBytes: source})
+	retention := source * retainedEntryCharge(len(text))
+	r, err := newRing(Limits{RetainedBytes: retention, DefaultReadEntries: 100, DefaultReadBytes: source})
 	if err != nil {
 		b.Fatal(err)
 	}
 	for range source {
-		if _, err := r.append(Stdout, time.Time{}, "x"); err != nil {
+		if _, err := r.append(Stdout, time.Time{}, text); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -92,12 +95,13 @@ func BenchmarkReadTailLarge(b *testing.B) {
 }
 
 func BenchmarkFollowerNotification(b *testing.B) {
-	const retention = 128
+	text := "benchmark output line with a stable payload\n"
+	entryCharge := retainedEntryCharge(len(text))
+	retention := 2 * entryCharge
 	store, err := NewStore(Limits{RetainedBytes: retention, DefaultReadEntries: 1, DefaultReadBytes: retention})
 	if err != nil {
 		b.Fatal(err)
 	}
-	text := "benchmark output line with a stable payload\n"
 	sub := store.Subscribe(ReadOptions{MaxEntries: 1, MaxBytes: retention})
 	ctx := context.Background()
 	b.ReportAllocs()
@@ -117,7 +121,7 @@ func BenchmarkFollowerNotification(b *testing.B) {
 	}
 	b.StopTimer()
 
-	entryBound := retention / len(text)
+	entryBound := retention / entryCharge
 	if store.ring.bytes > retention {
 		b.Fatalf("benchmark retained %d bytes, want <= %d", store.ring.bytes, retention)
 	}
