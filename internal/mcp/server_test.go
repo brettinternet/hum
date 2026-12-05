@@ -1063,6 +1063,71 @@ func TestCollectionToolTextUnchanged(t *testing.T) {
 	}
 }
 
+func TestToolAnnotations(t *testing.T) {
+	want := map[string]toolAnnotations{
+		"list":    {ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"status":  {ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"logs":    {ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"events":  {ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"wait":    {ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"start":   {ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"up":      {ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		"restart": {ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
+		"stop":    {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true, OpenWorldHint: false},
+		"down":    {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true, OpenWorldHint: false},
+		"remove":  {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: true, OpenWorldHint: false},
+		"signal":  {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+		"input":   {ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
+	}
+
+	server := NewServer(Options{})
+	toolsValue, rpcErr := server.handleRequest(context.Background(), rpcRequest{JSONRPC: "2.0", ID: json.RawMessage(`"annotations"`), Method: "tools/list"})
+	if rpcErr != nil {
+		t.Fatalf("tools/list: %#v", rpcErr)
+	}
+	encoded, err := json.Marshal(toolsValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listing struct {
+		Tools []struct {
+			Name        string          `json:"name"`
+			Annotations json.RawMessage `json:"annotations"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(encoded, &listing); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if len(listing.Tools) != len(want) {
+		t.Fatalf("tools/list returned %d tools, want %d", len(listing.Tools), len(want))
+	}
+	for _, tool := range listing.Tools {
+		expected, ok := want[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool %q", tool.Name)
+			continue
+		}
+		var raw map[string]bool
+		if err := json.Unmarshal(tool.Annotations, &raw); err != nil {
+			t.Errorf("%s annotations decode: %v (raw=%s)", tool.Name, err, tool.Annotations)
+			continue
+		}
+		for _, key := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if _, present := raw[key]; !present {
+				t.Errorf("%s annotations missing explicit %s: %s", tool.Name, key, tool.Annotations)
+			}
+		}
+		var got toolAnnotations
+		if err := json.Unmarshal(tool.Annotations, &got); err != nil {
+			t.Errorf("%s annotations struct decode: %v", tool.Name, err)
+			continue
+		}
+		if got != expected {
+			t.Errorf("%s annotations = %+v, want %+v", tool.Name, got, expected)
+		}
+	}
+}
+
 var (
 	_ io.WriteCloser = (*frameShutdownWriter)(nil)
 	_ io.WriteCloser = (*gatedResponseWriter)(nil)

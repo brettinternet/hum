@@ -260,16 +260,24 @@ func mapError(err error) *ToolError {
 	return &ToolError{Code: "internal", Message: err.Error()}
 }
 
+type toolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	IdempotentHint  bool `json:"idempotentHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
 type toolDefinition struct {
-	Name         string         `json:"name"`
-	Description  string         `json:"description"`
-	InputSchema  map[string]any `json:"inputSchema"`
-	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+	Name         string           `json:"name"`
+	Description  string           `json:"description"`
+	Annotations  *toolAnnotations `json:"annotations,omitempty"`
+	InputSchema  map[string]any   `json:"inputSchema"`
+	OutputSchema map[string]any   `json:"outputSchema,omitempty"`
 }
 
 func objectSchema(properties map[string]any, required ...string) map[string]any {
 	if _, ok := properties["scope"]; !ok {
-		properties["scope"] = map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}, "default": protocol.ScopeProject, "description": "project (default) requires project_root; global is machine-wide and forbids project_root."}
+		properties["scope"] = map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}, "default": protocol.ScopeProject, "description": "project requires project_root; global forbids project_root."}
 	}
 	schema := map[string]any{"type": "object", "additionalProperties": false, "properties": properties, "required": required}
 	if _, hasRoot := properties["project_root"]; hasRoot {
@@ -287,6 +295,14 @@ func objectSchema(properties map[string]any, required ...string) map[string]any 
 	return schema
 }
 
+func outputObjectSchema(properties map[string]any, required ...string) map[string]any {
+	return map[string]any{"type": "object", "properties": properties, "required": required}
+}
+
+func refSchema(name string) map[string]any {
+	return map[string]any{"$ref": "#/$defs/" + name}
+}
+
 func stringProperty(description string) map[string]any {
 	return map[string]any{"type": "string", "description": description}
 }
@@ -294,264 +310,275 @@ func stringProperty(description string) map[string]any {
 var readinessMethods = []string{"match", "exec", "http", "tcp", "exit"}
 
 func (s *Server) toolDefinitions() []toolDefinition {
-	root := stringProperty("Absolute project directory; resolves to its Git root. Omit with global scope; else required.")
-	nameResolved := stringProperty("Declared process name or retained session name.")
-	nameExisting := stringProperty("Session name, including ad-hoc sessions.")
-	manifest := map[string]any{"type": "string", "minLength": 1, "description": "Manifest path in project_root. Default: .hum.yaml, then hum.yaml."}
+	root := stringProperty("Project dir. Omit with global scope; else required.")
+	nameResolved := stringProperty("Declared or retained name.")
+	nameExisting := stringProperty("Session name.")
+	manifest := map[string]any{"type": "string", "minLength": 1, "description": "Manifest path in project_root."}
 	waitProps := map[string]any{
 		"project_root": root,
 		"manifest":     manifest,
-		"no_wait":      map[string]any{"type": "boolean", "description": "Return after launch without waiting for readiness."},
-		"timeout_ms":   map[string]any{"type": "integer", "minimum": 1, "description": "Readiness timeout in ms. Overrides ready.timeout (default 30000)."},
+		"no_wait":      map[string]any{"type": "boolean", "description": "Skip readiness wait."},
+		"timeout_ms":   map[string]any{"type": "integer", "minimum": 1, "description": "Timeout ms (default 30000)."},
 	}
 	startProps := cloneProperties(waitProps)
 	startProps["name"] = nameResolved
 	restartProps := cloneProperties(waitProps)
 	restartProps["name"] = nameExisting
-	readiness := objectSchema(map[string]any{
+	strType := map[string]any{"type": "string"}
+	intType := map[string]any{"type": "integer"}
+	boolType := map[string]any{"type": "boolean"}
+	strArrayType := map[string]any{"type": "array", "items": strType}
+	readiness := outputObjectSchema(map[string]any{
 		"method":     map[string]any{"type": "string", "enum": readinessMethods},
-		"target":     map[string]any{"type": "string"},
-		"argv":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"interval":   map[string]any{"type": "integer", "minimum": 0},
-		"state":      map[string]any{"type": "string"},
-		"cursor":     map[string]any{"type": "integer", "minimum": 0},
-		"time":       map[string]any{"type": "string"},
-		"match":      map[string]any{"type": "string"},
-		"diagnostic": map[string]any{"type": "string"},
+		"target":     strType,
+		"argv":       strArrayType,
+		"interval":   intType,
+		"state":      strType,
+		"cursor":     intType,
+		"time":       strType,
+		"match":      strType,
+		"diagnostic": strType,
 	}, "state")
-	signalInfo := objectSchema(map[string]any{
-		"name":   map[string]any{"type": "string"},
-		"number": map[string]any{"type": "integer", "minimum": 1},
+	signalInfo := outputObjectSchema(map[string]any{
+		"name":   strType,
+		"number": intType,
 	}, "name", "number")
-	exit := objectSchema(map[string]any{
-		"code":   map[string]any{"type": "integer"},
-		"time":   map[string]any{"type": "string"},
-		"error":  map[string]any{"type": "string"},
+	exit := outputObjectSchema(map[string]any{
+		"code":   intType,
+		"time":   strType,
+		"error":  strType,
 		"signal": signalInfo,
 	}, "code", "time")
-	startupWarning := objectSchema(map[string]any{"project": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "outcome": map[string]any{"type": "string"}, "message": map[string]any{"type": "string"}}, "project", "name", "outcome", "message")
+	startupWarning := outputObjectSchema(map[string]any{"project": strType, "name": strType, "outcome": strType, "message": strType}, "project", "name", "outcome", "message")
 	startupWarningsSchema := map[string]any{"type": "array", "items": startupWarning}
-	portEndpoint := objectSchema(map[string]any{
+	startupWarningsRefSchema := map[string]any{"type": "array", "items": refSchema("warning")}
+	portEndpoint := outputObjectSchema(map[string]any{
 		"transport": map[string]any{"type": "string", "const": "tcp"},
-		"address":   map[string]any{"type": "string"},
-		"port":      map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
-		"pids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
+		"address":   strType,
+		"port":      intType,
+		"pids":      map[string]any{"type": "array", "items": intType},
 	}, "transport", "address", "port", "pids")
-	ports := objectSchema(map[string]any{
+	ports := outputObjectSchema(map[string]any{
 		"state":      map[string]any{"type": "string", "enum": []string{"available", "partial", "denied", "unavailable"}},
 		"listeners":  map[string]any{"type": "array", "items": portEndpoint},
-		"diagnostic": map[string]any{"type": "string"},
+		"diagnostic": strType,
 	}, "state", "listeners")
-	process := objectSchema(map[string]any{
-		"name": map[string]any{"type": "string"}, "session_id": map[string]any{"type": "string"}, "source": map[string]any{"type": "string"},
-		"scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}}, "project_root": map[string]any{"type": "string"},
-		"tty": map[string]any{"type": "boolean"}, "pid": map[string]any{"type": "integer"},
-		"pgid": map[string]any{"type": "integer"}, "cwd": map[string]any{"type": "string"},
-		"argv":  map[string]any{"type": []string{"array", "null"}, "items": map[string]any{"type": "string"}},
-		"start": map[string]any{"type": "string"}, "launch_cursor": map[string]any{"type": "integer", "minimum": 0},
-		"next_cursor": map[string]any{"type": "integer", "minimum": 0}, "state": map[string]any{"type": "string"},
-		"exit": exit, "exit_code": map[string]any{"type": "integer"}, "exited_at": map[string]any{"type": "string"},
-		"restart_count":        map[string]any{"type": "integer", "minimum": 0},
-		"followers":            map[string]any{"type": "integer", "minimum": 0},
-		"restart":              map[string]any{"type": "string", "enum": []string{"never", "on-failure"}},
-		"relaunches":           map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
-		"stop_grace":           map[string]any{"type": "integer", "minimum": 0},
-		"stop_grace_inherited": map[string]any{"type": "boolean"},
-		"next_launch_at":       map[string]any{"type": "string"},
-		"readiness":            readiness,
-		"warnings":             startupWarningsSchema,
-	}, "name", "session_id", "source", "scope", "tty", "cwd", "argv", "state", "launch_cursor", "followers", "restart", "relaunches", "stop_grace", "stop_grace_inherited")
-	statusProcessProperties := cloneProperties(process["properties"].(map[string]any))
-	statusProcessProperties["ports"] = ports
-	statusProcess := objectSchema(statusProcessProperties, process["required"].([]string)...)
-	toolError := objectSchema(map[string]any{"code": map[string]any{"type": "string"}, "message": map[string]any{"type": "string"}, "details": map[string]any{}}, "code", "message")
-	outputEntry := objectSchema(map[string]any{"cursor": map[string]any{"type": "integer", "minimum": 0}, "stream": map[string]any{"type": "string"}, "time": map[string]any{"type": "string"}, "text": map[string]any{"type": "string"}}, "cursor", "stream", "time", "text")
-	recentOutput := objectSchema(map[string]any{"session_id": map[string]any{"type": "string"}, "entries": map[string]any{"type": "array", "maxItems": orchestrate.RecentOutputEntries, "items": outputEntry}, "next": map[string]any{"type": "integer", "minimum": 0}}, "session_id", "entries")
-	launch := objectSchema(map[string]any{"name": map[string]any{"type": "string"}, "outcome": map[string]any{"type": "string"}, "process": process, "error": toolError, "recent_output": recentOutput, "blocked_by": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "existing_state": map[string]any{"type": "string", "enum": []string{"running", "stopped", "exited"}}, "changed_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "environment_changed": map[string]any{"type": "boolean"}, "guidance": map[string]any{"type": "string"}}, "name", "outcome")
-	restart := objectSchema(map[string]any{
-		"name":                 map[string]any{"type": "string"},
-		"session_id":           map[string]any{"type": "string"},
-		"outcome":              map[string]any{"type": "string"},
-		"readiness":            map[string]any{"type": "string"},
-		"pid":                  map[string]any{"type": "integer"},
-		"launch_cursor":        map[string]any{"type": "integer", "minimum": 0},
-		"message":              map[string]any{"type": "string"},
-		"source":               map[string]any{"type": "string"},
-		"root":                 map[string]any{"type": "string"},
-		"tty":                  map[string]any{"type": "boolean"},
-		"pgid":                 map[string]any{"type": "integer"},
-		"cwd":                  map[string]any{"type": "string"},
-		"argv":                 map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"start":                map[string]any{"type": "string"},
-		"next_cursor":          map[string]any{"type": "integer", "minimum": 0},
-		"state":                map[string]any{"type": "string"},
+	processRequired := []string{"name", "session_id", "source", "scope", "tty", "cwd", "argv", "state", "launch_cursor", "followers", "restart", "relaunches", "stop_grace", "stop_grace_inherited"}
+	makeProcessSchema := func(warningsSchema map[string]any, withPorts bool) map[string]any {
+		props := map[string]any{
+			"name": strType, "session_id": strType, "source": strType,
+			"scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}}, "project_root": strType,
+			"tty": boolType, "pid": intType,
+			"pgid": intType, "cwd": strType,
+			"argv":  map[string]any{"type": []string{"array", "null"}, "items": strType},
+			"start": strType, "launch_cursor": intType,
+			"next_cursor": intType, "state": strType,
+			"exit": exit, "exit_code": intType, "exited_at": strType,
+			"restart_count":        intType,
+			"followers":            intType,
+			"restart":              map[string]any{"type": "string", "enum": []string{"never", "on-failure"}},
+			"relaunches":           intType,
+			"stop_grace":           intType,
+			"stop_grace_inherited": boolType,
+			"next_launch_at":       strType,
+			"readiness":            readiness,
+			"warnings":             warningsSchema,
+		}
+		if withPorts {
+			props["ports"] = ports
+		}
+		return outputObjectSchema(props, processRequired...)
+	}
+	process := makeProcessSchema(startupWarningsSchema, false)
+	statusProcess := makeProcessSchema(startupWarningsSchema, true)
+	toolError := outputObjectSchema(map[string]any{"code": strType, "message": strType, "details": map[string]any{}}, "code", "message")
+	outputEntry := outputObjectSchema(map[string]any{"cursor": intType, "stream": strType, "time": strType, "text": strType}, "cursor", "stream", "time", "text")
+	recentOutput := outputObjectSchema(map[string]any{"session_id": strType, "entries": map[string]any{"type": "array", "maxItems": orchestrate.RecentOutputEntries, "items": outputEntry}, "next": intType}, "session_id", "entries")
+	makeLaunchSchema := func(proc map[string]any, closed bool) map[string]any {
+		schema := outputObjectSchema(map[string]any{"name": strType, "outcome": strType, "process": proc, "error": toolError, "recent_output": recentOutput, "blocked_by": strArrayType, "existing_state": map[string]any{"type": "string", "enum": []string{"running", "stopped", "exited"}}, "changed_fields": strArrayType, "environment_changed": boolType, "guidance": strType}, "name", "outcome")
+		if closed {
+			schema["additionalProperties"] = false
+		}
+		return schema
+	}
+	launch := makeLaunchSchema(process, false)
+	upOutput := outputObjectSchema(map[string]any{
+		"results":  map[string]any{"type": "array", "items": makeLaunchSchema(makeProcessSchema(startupWarningsRefSchema, false), true)},
+		"warnings": startupWarningsRefSchema,
+	}, "results")
+	upOutput["$defs"] = map[string]any{"warning": startupWarning}
+	restart := outputObjectSchema(map[string]any{
+		"name":                 strType,
+		"session_id":           strType,
+		"outcome":              strType,
+		"readiness":            strType,
+		"pid":                  intType,
+		"launch_cursor":        intType,
+		"message":              strType,
+		"source":               strType,
+		"root":                 strType,
+		"tty":                  boolType,
+		"pgid":                 intType,
+		"cwd":                  strType,
+		"argv":                 strArrayType,
+		"start":                strType,
+		"next_cursor":          intType,
+		"state":                strType,
 		"exit":                 exit,
-		"exit_code":            map[string]any{"type": "integer"},
-		"exited_at":            map[string]any{"type": "string"},
-		"restart_count":        map[string]any{"type": "integer", "minimum": 0},
-		"followers":            map[string]any{"type": "integer", "minimum": 0},
+		"exit_code":            intType,
+		"exited_at":            strType,
+		"restart_count":        intType,
+		"followers":            intType,
 		"restart":              map[string]any{"type": "string", "enum": []string{"never", "on-failure"}},
-		"relaunches":           map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
-		"stop_grace":           map[string]any{"type": "integer", "minimum": 0},
-		"stop_grace_inherited": map[string]any{"type": "boolean"},
-		"next_launch_at":       map[string]any{"type": "string"},
+		"relaunches":           intType,
+		"stop_grace":           intType,
+		"stop_grace_inherited": boolType,
+		"next_launch_at":       strType,
 		"readiness_method":     map[string]any{"type": "string", "enum": readinessMethods},
-		"readiness_match":      map[string]any{"type": "string"},
-		"readiness_target":     map[string]any{"type": "string"},
-		"readiness_argv":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"readiness_interval":   map[string]any{"type": "integer", "minimum": 0},
-		"readiness_diagnostic": map[string]any{"type": "string"},
+		"readiness_match":      strType,
+		"readiness_target":     strType,
+		"readiness_argv":       strArrayType,
+		"readiness_interval":   intType,
+		"readiness_diagnostic": strType,
 		"recent_output":        recentOutput,
 	}, "name", "outcome", "readiness", "pid", "launch_cursor")
-	stop := objectSchema(map[string]any{"name": map[string]any{"type": "string"}, "state": map[string]any{"type": "string"}, "error": toolError}, "name", "state")
-	output := objectSchema(map[string]any{"session_id": map[string]any{"type": "string"}, "entries": map[string]any{"type": []string{"array", "null"}, "items": outputEntry}, "next": map[string]any{"type": "integer", "minimum": 0}, "oldest": map[string]any{"type": "integer", "minimum": 0}, "latest": map[string]any{"type": "integer", "minimum": 0}, "evicted_through": map[string]any{"type": "integer", "minimum": 0}, "truncated": map[string]any{"type": "boolean"}, "more": map[string]any{"type": "boolean"}}, "session_id", "entries")
-	wait := objectSchema(map[string]any{"op": map[string]any{"type": "string"}, "ok": map[string]any{"type": "boolean"}, "outcome": map[string]any{"type": "string"}, "cursor": map[string]any{"type": "integer", "minimum": 0}, "session_id": map[string]any{"type": "string"}, "exit": exit, "process_observed": map[string]any{"type": "boolean"}, "message": map[string]any{"type": "string"}}, "op", "ok", "cursor", "session_id")
-	inputText := map[string]any{"type": "string", "minLength": 1, "description": "Exact UTF-8 text. No newline is added. Provide exactly one of text or base64."}
+	stop := outputObjectSchema(map[string]any{"name": strType, "state": strType, "error": toolError}, "name", "state")
+	output := outputObjectSchema(map[string]any{"session_id": strType, "entries": map[string]any{"type": []string{"array", "null"}, "items": outputEntry}, "next": intType, "oldest": intType, "latest": intType, "evicted_through": intType, "truncated": boolType, "more": boolType}, "session_id", "entries")
+	wait := outputObjectSchema(map[string]any{"op": strType, "ok": boolType, "outcome": strType, "cursor": intType, "session_id": strType, "exit": exit, "process_observed": boolType, "message": strType}, "op", "ok", "cursor", "session_id")
+	inputText := map[string]any{"type": "string", "minLength": 1, "description": "UTF-8 text, no added newline. Provide exactly one of text or base64."}
 	inputBase64 := map[string]any{
 		"type": "string", "minLength": 1, "maxLength": 43692,
 		"pattern":         "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
-		"contentEncoding": "base64", "description": "Padded base64 without whitespace; 1-32768 decoded bytes. Provide exactly one of text or base64.",
+		"contentEncoding": "base64", "description": "Padded base64 without whitespace (1-32768B). Provide exactly one of text or base64.",
 	}
 	inputSchema := objectSchema(map[string]any{
 		"project_root": root, "name": nameExisting, "text": inputText, "base64": inputBase64,
 	}, "project_root", "name")
-	inputResult := objectSchema(map[string]any{
-		"name":          map[string]any{"type": "string"},
-		"bytes":         map[string]any{"type": "integer", "minimum": 1},
-		"launch_cursor": map[string]any{"type": "integer", "minimum": 0},
+	inputResult := outputObjectSchema(map[string]any{
+		"name":          strType,
+		"bytes":         intType,
+		"launch_cursor": intType,
 	}, "name", "bytes", "launch_cursor")
-	signalResult := objectSchema(map[string]any{
-		"name":   map[string]any{"type": "string"},
+	inputResult["additionalProperties"] = false
+	signalResult := outputObjectSchema(map[string]any{
+		"name":   strType,
 		"signal": signalInfo,
 		"status": map[string]any{"type": "string", "enum": []string{"sent"}},
 	}, "name", "signal", "status")
 	signalSchema := objectSchema(map[string]any{
 		"project_root": root,
 		"name":         nameExisting,
-		"signal":       stringProperty("Signal name (SIG prefix optional) or positive number."),
+		"signal":       stringProperty("Signal name or number."),
 	}, "project_root", "name", "signal")
 	removeSchema := objectSchema(map[string]any{
 		"project_root": root,
-		"name":         stringProperty("Session name, including ad-hoc sessions. Provide name or all: true, not both."),
-		"all":          map[string]any{"type": "boolean", "description": "true removes every session in the scope. Provide name or all: true, not both."},
+		"name":         stringProperty("Session name (or all: true)."),
+		"all":          map[string]any{"type": "boolean", "description": "Remove all in scope (or name)."},
 	}, "project_root")
 	collectionResults := func(items map[string]any) map[string]any {
-		return objectSchema(map[string]any{"results": map[string]any{"type": "array", "items": items}, "warnings": startupWarningsSchema}, "results")
+		return outputObjectSchema(map[string]any{"results": map[string]any{"type": "array", "items": items}, "warnings": startupWarningsSchema}, "results")
 	}
-	portLookupProcessProperties := cloneProperties(process["properties"].(map[string]any))
-	portLookupProcessProperties["ports"] = ports
-	portLookupProcess := objectSchema(portLookupProcessProperties, process["required"].([]string)...)
-	incompletePortInspection := objectSchema(map[string]any{
-		"name": map[string]any{"type": "string"}, "scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}},
-		"project_root": map[string]any{"type": "string"}, "state": map[string]any{"type": "string", "enum": []string{"partial", "denied", "unavailable"}},
-		"diagnostic": map[string]any{"type": "string"},
+	removeOutput := map[string]any{
+		"type": "object",
+		"$defs": map[string]any{
+			"stop": stop,
+		},
+		"oneOf": []any{refSchema("stop"), collectionResults(refSchema("stop"))},
+	}
+	portLookupProcess := makeProcessSchema(startupWarningsRefSchema, true)
+	incompletePortInspection := outputObjectSchema(map[string]any{
+		"name": strType, "scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}},
+		"project_root": strType, "state": map[string]any{"type": "string", "enum": []string{"partial", "denied", "unavailable"}},
+		"diagnostic": strType,
 	}, "name", "scope", "project_root", "state", "diagnostic")
-	portLookupOutput := objectSchema(map[string]any{
+	portLookupOutput := outputObjectSchema(map[string]any{
 		"processes":  map[string]any{"type": "array", "items": portLookupProcess},
 		"incomplete": map[string]any{"type": "array", "items": incompletePortInspection},
-		"warnings":   startupWarningsSchema,
+		"warnings":   startupWarningsRefSchema,
 	}, "processes")
+	portLookupOutput["$defs"] = map[string]any{"warning": startupWarning}
 	upSchema := objectSchema(waitProps, "project_root")
 	upSchema["required"] = []string{"project_root"}
-	upSchema["properties"].(map[string]any)["project_root"] = stringProperty("Absolute project directory; resolves to its Git root.")
-	upSchema["properties"].(map[string]any)["scope"] = map[string]any{"type": "string", "const": protocol.ScopeProject, "default": protocol.ScopeProject, "description": "Only project scope is supported."}
+	upSchema["properties"].(map[string]any)["project_root"] = stringProperty("Absolute project dir.")
+	upSchema["properties"].(map[string]any)["scope"] = map[string]any{"type": "string", "const": protocol.ScopeProject, "default": protocol.ScopeProject, "description": "Project only."}
 	upSchema["properties"].(map[string]any)["names"] = map[string]any{
 		"type": "array", "minItems": 1, "maxItems": 2000, "uniqueItems": true,
 		"items":       map[string]any{"type": "string", "minLength": 1},
-		"description": "Declared names to start with their after prerequisites. Omit for all.",
+		"description": "Declared names; omit for all.",
 	}
 	listSchema := objectSchema(map[string]any{
 		"project_root": root, "manifest": manifest,
-		"all":  map[string]any{"type": "boolean", "description": "List every scope, not just this project. Cannot be combined with global scope."},
-		"port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535, "description": "Find Hum listeners on this TCP port in every scope. Not with global scope or all: false."},
+		"all":  map[string]any{"type": "boolean", "description": "Include all scopes."},
+		"port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535, "description": "Filter by TCP port across scopes."},
 	}, "project_root")
 	logsSchema := objectSchema(map[string]any{
 		"project_root": root,
 		"name":         nameExisting,
-		"stream":       map[string]any{"type": "string", "enum": []string{string(protocol.StreamStdout), string(protocol.StreamStderr), string(protocol.StreamSystem), string(protocol.StreamBoth)}, "default": protocol.StreamBoth, "description": "Stream to read; system is supervision output. Default: both."},
-		"after":        map[string]any{"type": "integer", "minimum": 0, "description": "Read entries after this cursor. Requires session_id."},
-		"session_id":   map[string]any{"type": "string", "minLength": 1, "description": "Output session ID that the cursor belongs to."},
-		"since_ms":     map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.MaxDurationMilliseconds, "description": "Only entries from the last N ms."},
-		"tail":         map[string]any{"type": "integer", "minimum": 0, "description": "Return the last N selected entries."},
-		"match":        map[string]any{"type": "string", "minLength": 1, "description": "Regex; return only matching entries."},
-		"context":      map[string]any{"type": "integer", "minimum": 0, "description": "Entries to include around each match. Requires match."},
-		"max_entries":  map[string]any{"type": "integer", "minimum": 1, "description": "Maximum entries to return."},
-		"max_bytes":    map[string]any{"type": "integer", "minimum": 1, "description": "Maximum text bytes to return; entries are never split."},
+		"stream":       map[string]any{"type": "string", "enum": []string{string(protocol.StreamStdout), string(protocol.StreamStderr), string(protocol.StreamSystem), string(protocol.StreamBoth)}, "default": protocol.StreamBoth, "description": "Stream to read."},
+		"after":        map[string]any{"type": "integer", "minimum": 0, "description": "Cursor (needs session_id)."},
+		"session_id":   map[string]any{"type": "string", "minLength": 1, "description": "Session ID for after."},
+		"since_ms":     map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.MaxDurationMilliseconds, "description": "Last N ms."},
+		"tail":         map[string]any{"type": "integer", "minimum": 0, "description": "Last N entries."},
+		"match":        map[string]any{"type": "string", "minLength": 1, "description": "Regex filter."},
+		"context":      map[string]any{"type": "integer", "minimum": 0, "description": "Lines around match."},
+		"max_entries":  map[string]any{"type": "integer", "minimum": 1, "description": "Max entries."},
+		"max_bytes":    map[string]any{"type": "integer", "minimum": 1, "description": "Max text bytes."},
 	}, "project_root", "name")
 	logsSchema["dependentRequired"] = map[string]any{"context": []string{"match"}, "after": []string{"session_id"}}
 	event := objectSchema(map[string]any{
-		"project_root": root, "names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 2000, "description": "Only events for these process names."},
-		"since_ms": map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.MaxDurationMilliseconds, "description": "Only events from the last N ms."},
-		"kinds":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{string(protocol.EventLifecycle), string(protocol.EventOperation)}}, "description": "Only these event kinds."},
-		"failed":   map[string]any{"type": "boolean", "description": "Only failures."}, "match": map[string]any{"type": "string", "description": "Regex on process name and detail."},
-		"tail": map[string]any{"type": "integer", "minimum": 1, "maximum": 2000, "description": "Return the last N events."}, "after_cursor": map[string]any{"type": "integer", "minimum": 0, "description": "Read events after this cursor."}, "max_bytes": map[string]any{"type": "integer", "minimum": 1, "description": "Maximum bytes of returned events, excluding metadata."},
+		"project_root": root, "names": map[string]any{"type": "array", "items": strType, "maxItems": 2000, "description": "Process names."},
+		"since_ms": map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.MaxDurationMilliseconds, "description": "Last N ms."},
+		"kinds":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{string(protocol.EventLifecycle), string(protocol.EventOperation)}}, "description": "Event kinds."},
+		"failed":   map[string]any{"type": "boolean", "description": "Only failures."}, "match": map[string]any{"type": "string", "description": "Regex filter."},
+		"tail": map[string]any{"type": "integer", "minimum": 1, "maximum": 2000, "description": "Last N events."}, "after_cursor": map[string]any{"type": "integer", "minimum": 0, "description": "After cursor."}, "max_bytes": map[string]any{"type": "integer", "minimum": 1, "description": "Max event bytes."},
 	})
-	eventRecord := objectSchema(map[string]any{
-		"cursor":         map[string]any{"type": "integer", "minimum": 1},
-		"time":           map[string]any{"type": "string", "format": "date-time"},
+	eventRecord := outputObjectSchema(map[string]any{
+		"cursor":         intType,
+		"time":           strType,
 		"kind":           map[string]any{"type": "string", "enum": []string{string(protocol.EventLifecycle), string(protocol.EventOperation)}},
-		"name":           map[string]any{"type": "string"},
-		"event":          map[string]any{"type": "string"},
-		"detail":         map[string]any{"type": "string"},
-		"operation_id":   map[string]any{"type": "string"},
+		"name":           strType,
+		"event":          strType,
+		"detail":         strType,
+		"operation_id":   strType,
 		"origin":         map[string]any{"type": "string", "enum": []string{"cli", "mcp"}},
-		"outcome":        map[string]any{"type": "string"},
-		"exit_code":      map[string]any{"type": "integer"},
-		"signal":         map[string]any{"type": "string"},
-		"log_cursor":     map[string]any{"type": "integer", "minimum": 0},
-		"log_session_id": map[string]any{"type": "string"},
+		"outcome":        strType,
+		"exit_code":      intType,
+		"signal":         strType,
+		"log_cursor":     intType,
+		"log_session_id": strType,
 	}, "cursor", "time", "kind", "name", "event")
-	eventOutput := objectSchema(map[string]any{
-		"events": map[string]any{"type": []string{"array", "null"}, "items": eventRecord}, "next_cursor": map[string]any{"type": "integer", "minimum": 0},
-		"truncated": map[string]any{"type": "boolean"}, "has_more": map[string]any{"type": "boolean"},
+	eventOutput := outputObjectSchema(map[string]any{
+		"events": map[string]any{"type": []string{"array", "null"}, "items": eventRecord}, "next_cursor": intType,
+		"truncated": boolType, "has_more": boolType,
 	}, "events", "next_cursor", "truncated", "has_more")
 	waitInputSchema := objectSchema(map[string]any{
 		"project_root": root,
-		"name":         stringProperty("Session name. Without after, it need not be started yet."),
-		"after":        map[string]any{"type": "integer", "minimum": 0, "description": "Wait for output after this cursor. Requires session_id. Default: current launch."},
-		"session_id":   map[string]any{"type": "string", "minLength": 1, "description": "Output session ID that the cursor belongs to."},
-		"match":        map[string]any{"type": "string", "description": "Regex; return when new output matches. Omit to wait for exit."},
-		"timeout_ms":   map[string]any{"type": "integer", "minimum": 1, "description": "Maximum wait in ms. Default: 30000."},
+		"name":         nameExisting,
+		"after":        map[string]any{"type": "integer", "minimum": 0, "description": "Cursor (needs session_id)."},
+		"session_id":   map[string]any{"type": "string", "minLength": 1, "description": "Session ID for after."},
+		"match":        map[string]any{"type": "string", "description": "Regex; omit to wait for exit."},
+		"timeout_ms":   map[string]any{"type": "integer", "minimum": 1, "description": "Timeout ms (default 30000)."},
 	}, "project_root", "name")
 	waitInputSchema["dependentRequired"] = map[string]any{"after": []string{"session_id"}}
-	definitions := []toolDefinition{
-		{Name: "start", Description: "Start one process and wait until ready. Does not start its after prerequisites; use up for that.", InputSchema: objectSchema(startProps, "project_root", "name"), OutputSchema: launch},
-		{Name: "up", Description: "Start all declared processes, or the named ones, with their after prerequisites. Waits until ready.", InputSchema: upSchema, OutputSchema: collectionResults(launch)},
-		{Name: "down", Description: "Stop every session, dependents first.", InputSchema: objectSchema(map[string]any{"project_root": root}, "project_root"), OutputSchema: collectionResults(stop)},
-		{Name: "list", Description: "List sessions, or find Hum processes listening on a TCP port.", InputSchema: listSchema, OutputSchema: portLookupOutput},
-		{Name: "status", Description: "Show one session's state and TCP listeners.", InputSchema: objectSchema(map[string]any{"project_root": root, "name": nameExisting}, "project_root", "name"), OutputSchema: statusProcess},
-		{Name: "logs", Description: "Read bounded output. Filter by stream, cursor, time, tail, or regex.", InputSchema: logsSchema, OutputSchema: output},
-		{Name: "wait", Description: "Wait until new output matches or the process exits, up to timeout_ms.", InputSchema: waitInputSchema, OutputSchema: wait},
-		{Name: "input", Description: "Send exact text or base64 bytes once to a running TTY. No newline is added.", InputSchema: inputSchema, OutputSchema: inputResult},
-		{Name: "restart", Description: "Restart one session, applying definition changes, and wait until ready.", InputSchema: objectSchema(restartProps, "project_root", "name"), OutputSchema: restart},
-		{Name: "stop", Description: "Stop one session. Keeps its record and output.", InputSchema: objectSchema(map[string]any{"project_root": root, "name": nameExisting}, "project_root", "name"), OutputSchema: stop},
-		{Name: "remove", Description: "Stop sessions and discard their state and output. Never edits the manifest.", InputSchema: removeSchema, OutputSchema: map[string]any{"type": "object", "oneOf": []any{stop, collectionResults(stop)}}},
-		{Name: "signal", Description: "Send a signal. Unlike stop, it does not cancel automatic restarts.", InputSchema: signalSchema, OutputSchema: signalResult},
-		{Name: "events", Description: "Read recent starts, exits, failures, and operations.", InputSchema: event, OutputSchema: eventOutput},
-	}
-	const scopeDescription = " Set scope to global for machine-wide sessions."
-	for index := range definitions {
-		if definitions[index].Name != "up" {
-			definitions[index].Description += scopeDescription
-		}
-		// objectSchema adds the input scope description even to nested output
-		// objects; strip it only from outputs without changing their constraints.
-		removeSchemaDescriptions(definitions[index].OutputSchema)
-	}
-	return definitions
-}
-
-func removeSchemaDescriptions(value any) {
-	switch node := value.(type) {
-	case map[string]any:
-		delete(node, "description")
-		for _, child := range node {
-			removeSchemaDescriptions(child)
-		}
-	case []any:
-		for _, child := range node {
-			removeSchemaDescriptions(child)
-		}
+	readOnly := &toolAnnotations{ReadOnlyHint: true, IdempotentHint: true}
+	idempotentStart := &toolAnnotations{IdempotentHint: true}
+	nonIdempotent := &toolAnnotations{}
+	destructiveIdempotent := &toolAnnotations{DestructiveHint: true, IdempotentHint: true}
+	destructiveNonIdempotent := &toolAnnotations{DestructiveHint: true}
+	return []toolDefinition{
+		{Name: "start", Description: "Start one process and wait until ready (use up for after deps).", Annotations: idempotentStart, InputSchema: objectSchema(startProps, "project_root", "name"), OutputSchema: launch},
+		{Name: "up", Description: "Start declared processes with after deps and wait until ready.", Annotations: idempotentStart, InputSchema: upSchema, OutputSchema: upOutput},
+		{Name: "down", Description: "Stop every session, dependents first.", Annotations: destructiveIdempotent, InputSchema: objectSchema(map[string]any{"project_root": root}, "project_root"), OutputSchema: collectionResults(stop)},
+		{Name: "list", Description: "List sessions, or find Hum TCP listeners on a port.", Annotations: readOnly, InputSchema: listSchema, OutputSchema: portLookupOutput},
+		{Name: "status", Description: "Show one session's state and TCP listeners.", Annotations: readOnly, InputSchema: objectSchema(map[string]any{"project_root": root, "name": nameExisting}, "project_root", "name"), OutputSchema: statusProcess},
+		{Name: "logs", Description: "Read bounded output by stream, cursor, time, tail, or regex.", Annotations: readOnly, InputSchema: logsSchema, OutputSchema: output},
+		{Name: "wait", Description: "Wait for output match or process exit, up to timeout_ms.", Annotations: readOnly, InputSchema: waitInputSchema, OutputSchema: wait},
+		{Name: "input", Description: "Send exact text or base64 bytes once to a running TTY.", Annotations: destructiveNonIdempotent, InputSchema: inputSchema, OutputSchema: inputResult},
+		{Name: "restart", Description: "Restart one session with definition changes and wait until ready.", Annotations: nonIdempotent, InputSchema: objectSchema(restartProps, "project_root", "name"), OutputSchema: restart},
+		{Name: "stop", Description: "Stop one session, keeping its record and output.", Annotations: destructiveIdempotent, InputSchema: objectSchema(map[string]any{"project_root": root, "name": nameExisting}, "project_root", "name"), OutputSchema: stop},
+		{Name: "remove", Description: "Stop sessions and discard state and output.", Annotations: destructiveIdempotent, InputSchema: removeSchema, OutputSchema: removeOutput},
+		{Name: "signal", Description: "Send a signal without cancelling automatic restarts.", Annotations: destructiveNonIdempotent, InputSchema: signalSchema, OutputSchema: signalResult},
+		{Name: "events", Description: "Read recent starts, exits, failures, and operations.", Annotations: readOnly, InputSchema: event, OutputSchema: eventOutput},
 	}
 }
 
