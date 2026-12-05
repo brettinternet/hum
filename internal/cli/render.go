@@ -200,8 +200,47 @@ type listTable struct {
 	rows   []listRow
 }
 
+func formatCompactUptime(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	totalSeconds := int64(d / time.Second)
+	if totalSeconds < 60 {
+		return fmt.Sprintf("%ds", totalSeconds)
+	}
+	totalMinutes := totalSeconds / 60
+	if totalMinutes < 60 {
+		return fmt.Sprintf("%dm", totalMinutes)
+	}
+	totalHours := totalMinutes / 60
+	minutes := totalMinutes % 60
+	if totalHours < 24 {
+		if minutes == 0 {
+			return fmt.Sprintf("%dh", totalHours)
+		}
+		return fmt.Sprintf("%dh%dm", totalHours, minutes)
+	}
+	days := totalHours / 24
+	hours := totalHours % 24
+	if hours == 0 {
+		return fmt.Sprintf("%dd", days)
+	}
+	return fmt.Sprintf("%dd%dh", days, hours)
+}
+
+func processUptimeText(process app.Process, now time.Time) string {
+	if !app.IsActiveState(process.State) || process.Start.IsZero() {
+		return ""
+	}
+	return formatCompactUptime(now.Sub(process.Start))
+}
+
 func buildListTable(processes []app.Process, all, full bool) listTable {
-	header := listRow{styledListCell("NAME", ansiBold), styledListCell("STATE", ansiBold), styledListCell("PID", ansiBold)}
+	return buildListTableAt(processes, all, full, time.Now())
+}
+
+func buildListTableAt(processes []app.Process, all, full bool, now time.Time) listTable {
+	header := listRow{styledListCell("NAME", ansiBold), styledListCell("STATE", ansiBold), styledListCell("PID", ansiBold), styledListCell("UPTIME", ansiBold)}
 	if full {
 		header = append(header, styledListCell("SOURCE", ansiBold), styledListCell("ARGV", ansiBold))
 	}
@@ -218,7 +257,7 @@ func buildListTable(processes []app.Process, all, full bool) listTable {
 			}
 		}
 		state := styledListCell(processStateText(process), processStateStyle(process.State, process.ExitCode))
-		row := listRow{plainListCell(process.Name), state, plainListCell(pid)}
+		row := listRow{plainListCell(process.Name), state, plainListCell(pid), plainListCell(processUptimeText(process, now))}
 		if full {
 			row = append(row, plainListCell("source="+process.Source), plainListCell("argv="+shellJoin(process.Argv)))
 		}
@@ -314,10 +353,18 @@ func appendReadinessDetailCells(row *listRow, process app.Process) {
 }
 
 func renderListHuman(w io.Writer, processes []app.Process, all, full bool, roots ...string) error {
-	return renderListHumanWithPolicy(w, processes, all, full, colorPolicyForWriter(w), roots...)
+	return renderListHumanWithPolicyAt(w, processes, all, full, colorPolicyForWriter(w), time.Now(), roots...)
+}
+
+func renderListHumanAt(w io.Writer, processes []app.Process, all, full bool, now time.Time, roots ...string) error {
+	return renderListHumanWithPolicyAt(w, processes, all, full, colorPolicyForWriter(w), now, roots...)
 }
 
 func renderListHumanWithPolicy(w io.Writer, processes []app.Process, all, full bool, policy colorPolicy, roots ...string) error {
+	return renderListHumanWithPolicyAt(w, processes, all, full, policy, time.Now(), roots...)
+}
+
+func renderListHumanWithPolicyAt(w io.Writer, processes []app.Process, all, full bool, policy colorPolicy, now time.Time, roots ...string) error {
 	if len(processes) == 0 {
 		message := stopUnavailableMessage
 		if len(roots) != 0 && roots[0] != "" {
@@ -349,13 +396,13 @@ func renderListHumanWithPolicy(w io.Writer, processes []app.Process, all, full b
 			} else if _, err := fmt.Fprintf(w, "Project: %s (hum --project %s)\n", root, shellEscape(root)); err != nil {
 				return err
 			}
-			if err := writeLifecycleTable(w, buildListTable(groups[root], false, full), policy); err != nil {
+			if err := writeLifecycleTable(w, buildListTableAt(groups[root], false, full, now), policy); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return writeLifecycleTable(w, buildListTable(processes, false, full), policy)
+	return writeLifecycleTable(w, buildListTableAt(processes, false, full, now), policy)
 }
 
 func renderPortLookupHuman(w io.Writer, port int, processes []app.Process, incomplete []protocol.PortLookupIncomplete) error {

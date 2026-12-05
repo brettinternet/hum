@@ -159,6 +159,14 @@ func TestList(t *testing.T) {
 	if strings.Contains(current, "worker") {
 		t.Fatalf("current-project list = %q, unexpectedly contains worker", current)
 	}
+	uptimeToken := regexp.MustCompile(`^\d+[smhd](\d+[mh])?$`)
+	currentLines := strings.Split(strings.TrimSpace(current), "\n")
+	if len(currentLines) != 2 || !reflect.DeepEqual(strings.Fields(currentLines[0]), []string{"NAME", "STATE", "PID", "UPTIME"}) {
+		t.Fatalf("current-project list header = %q, want NAME STATE PID UPTIME", current)
+	}
+	if fields := strings.Fields(currentLines[1]); len(fields) != 4 || !uptimeToken.MatchString(fields[3]) {
+		t.Fatalf("current-project list row = %q, want compact uptime in column 4", currentLines[1])
+	}
 	for _, detail := range []string{"SOURCE", "ARGV", "source=", "argv=", "readiness="} {
 		if strings.Contains(current, detail) {
 			t.Fatalf("compact current-project list = %q, unexpectedly contains %q", current, detail)
@@ -168,6 +176,10 @@ func TestList(t *testing.T) {
 	full, stderr, err := hum006ListLogsRunAt(t, project, context.Background(), "list", "--full")
 	if err != nil {
 		t.Fatalf("list current project in full: %v (stderr=%q)", err, stderr)
+	}
+	fullLines := strings.Split(strings.TrimSpace(full), "\n")
+	if len(fullLines) != 2 || !reflect.DeepEqual(strings.Fields(fullLines[0]), []string{"NAME", "STATE", "PID", "UPTIME", "SOURCE", "ARGV"}) {
+		t.Fatalf("full current-project list header = %q, want NAME STATE PID UPTIME SOURCE ARGV", full)
 	}
 	for _, detail := range []string{"SOURCE", "ARGV", "source=ad_hoc", "argv=/bin/sh"} {
 		if !strings.Contains(full, detail) {
@@ -179,7 +191,7 @@ func TestList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list all projects: %v (stderr=%q)", err, stderr)
 	}
-	for _, want := range []string{"api", "worker", project, otherProject} {
+	for _, want := range []string{"UPTIME", "api", "worker", project, otherProject} {
 		if !strings.Contains(all, want) {
 			t.Fatalf("all-project list = %q, missing %q", all, want)
 		}
@@ -270,6 +282,16 @@ func TestListStatusTerminalStates(t *testing.T) {
 	for _, want := range []string{"stopped", "zero", "failed", "signal"} {
 		if !strings.Contains(human, want) {
 			t.Fatalf("human list = %q, missing %q", human, want)
+		}
+	}
+	humanLines := strings.Split(strings.TrimRight(human, "\n"), "\n")
+	if len(humanLines) < 2 || !reflect.DeepEqual(strings.Fields(humanLines[0]), []string{"NAME", "STATE", "PID", "UPTIME"}) {
+		t.Fatalf("terminal human list header = %q, want NAME STATE PID UPTIME", human)
+	}
+	uptimeCol := strings.Index(humanLines[0], "UPTIME")
+	for _, line := range humanLines[1:] {
+		if len(line) > uptimeCol && strings.TrimSpace(line[uptimeCol:]) != "" {
+			t.Fatalf("terminal list row unexpectedly populated UPTIME: %q\n%s", line, human)
 		}
 	}
 	summary, stderr, err := stopShutdownRun(t, "status")
