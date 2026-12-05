@@ -11,7 +11,7 @@ import sys
 from typing import Callable, Mapping, Sequence
 
 PLUGIN_ID = "brettinternet.hum"
-RUNNING_STATES = {"running", "ready", "starting", "relaunching"}
+RUNNING_STATES = {"running", "descendants"}
 
 
 class PluginError(Exception):
@@ -167,6 +167,7 @@ def pane_open_command(
     name: str,
     operation: str,
     workspace_id: str | None = None,
+    hum_bin_path: str | None = None,
 ) -> list[str]:
     command = [
         herdr,
@@ -189,6 +190,8 @@ def pane_open_command(
         "--env",
         f"HUM_OPERATION={operation}",
     ]
+    if hum_bin_path:
+        command.extend(["--env", f"HUM_BIN_PATH={hum_bin_path}"])
     if workspace_id:
         command.extend(["--workspace", workspace_id])
     return command
@@ -257,6 +260,7 @@ def run_picker(environ: Mapping[str, str], runner: Runner = subprocess.run) -> i
             name,
             operation,
             environ.get("HERDR_WORKSPACE_ID"),
+            environ.get("HUM_BIN_PATH"),
         )
         result = runner(command, text=True, capture_output=True, check=False)
     else:

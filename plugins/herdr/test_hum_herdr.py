@@ -141,6 +141,57 @@ class HumHerdrTest(unittest.TestCase):
             self.assertIn(f"HUM_BIN_PATH=/opt/hum", command)
             self.assertIn(str(Path(workspace).resolve()), command)
 
+    def test_descendants_state_is_treated_as_running(self):
+        self.assertEqual(hum_herdr.RUNNING_STATES, {"running", "descendants"})
+        process = {"name": "web", "state": "descendants"}
+        self.assertTrue(hum_herdr.is_running(process))
+        self.assertEqual(
+            [key for key, _ in hum_herdr.operations_for(process)],
+            ["logs", "attach", "stop", "restart", "remove"],
+        )
+        self.assertEqual(hum_herdr.operation_for_mode(process, "start-attach"), "attach")
+        self.assertTrue(hum_herdr.eligible(process, "stop"))
+        self.assertTrue(hum_herdr.eligible(process, "restart"))
+        self.assertFalse(hum_herdr.eligible(process, "start"))
+
+    def test_run_picker_forwards_hum_bin_path_to_process_pane(self):
+        project = "/tmp/project"
+        processes = [{"name": "web", "state": "descendants", "project_root": project}]
+        runner = QueueRunner(
+            completed([], stdout='{"schema_version":1,"version":"dev","build_time":"unknown"}\n'),
+            completed([], stdout=json.dumps({"schema_version": 1, "processes": processes}) + "\n"),
+            completed([]),
+        )
+        environment = {
+            "HERDR_BIN_PATH": "/opt/herdr",
+            "HERDR_WORKSPACE_ID": "w7",
+            "HUM_BIN_PATH": "/opt/custom/hum",
+            "HUM_PICKER_MODE": "logs",
+        }
+        with mock.patch("hum_herdr._choose", side_effect=lambda _title, choices: choices[0][1]):
+            self.assertEqual(hum_herdr.run_picker(environment, runner), 0)
+        open_cmd = runner.calls[2][0]
+        self.assertEqual(open_cmd[:4], ["/opt/herdr", "plugin", "pane", "open"])
+        env_pairs = [(open_cmd[i], open_cmd[i + 1]) for i in range(len(open_cmd) - 1) if open_cmd[i] == "--env"]
+        self.assertIn(("--env", "HUM_BIN_PATH=/opt/custom/hum"), env_pairs)
+
+    def test_run_picker_omits_hum_bin_path_when_unset(self):
+        project = "/tmp/project"
+        processes = [{"name": "web", "state": "running", "project_root": project}]
+        runner = QueueRunner(
+            completed([], stdout='{"schema_version":1,"version":"dev","build_time":"unknown"}\n'),
+            completed([], stdout=json.dumps({"schema_version": 1, "processes": processes}) + "\n"),
+            completed([]),
+        )
+        environment = {
+            "HERDR_BIN_PATH": "/opt/herdr",
+            "HUM_PICKER_MODE": "logs",
+        }
+        with mock.patch("hum_herdr._choose", side_effect=lambda _title, choices: choices[0][1]):
+            self.assertEqual(hum_herdr.run_picker(environment, runner), 0)
+        open_cmd = runner.calls[2][0]
+        self.assertFalse(any(arg.startswith("HUM_BIN_PATH=") for arg in open_cmd))
+
     def test_start_attach_starts_then_executes_non_starting_attach(self):
         environment = {
             "HUM_BIN_PATH": "/opt/hum",
