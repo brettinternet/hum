@@ -128,7 +128,7 @@ func completionNamePosition(command *urfavecli.Command) bool {
 	}
 
 	switch command.Name {
-	case "logs", "start", "up", "restart", "stop", "remove":
+	case "events", "logs", "start", "up", "restart", "stop", "remove":
 		return true
 	case "run", "status", "wait", "input", "attach", "signal":
 		return len(values) == 0

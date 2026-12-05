@@ -132,7 +132,7 @@ processes:
 	want := "alpha\nruntime\nzeta\n"
 	// Named up accepts declarations only, so it omits the runtime-only session.
 	wantUp := "alpha\nzeta\n"
-	for _, command := range []string{"run", "start", "up", "status", "logs", "wait", "input", "restart", "stop", "remove", "attach", "signal"} {
+	for _, command := range []string{"run", "start", "up", "status", "logs", "events", "wait", "input", "restart", "stop", "remove", "attach", "signal"} {
 		t.Run(command, func(t *testing.T) {
 			wantNames := want
 			if command == "up" {
@@ -226,6 +226,46 @@ processes:
 
 	if !reflect.DeepEqual(completionManifestNames(manifestState{defs: []project.Definition{{Name: "z"}, {Name: "a"}, {Name: "z"}}}), []string{"a", "z"}) {
 		t.Fatal("manifest completion helper did not sort and deduplicate names")
+	}
+}
+
+func TestCompletionEventsProcessNames(t *testing.T) {
+	projectRoot := stopShutdownTestProject(t)
+	server, runtimeDir := stopShutdownTestServer(t, 100*time.Millisecond)
+	t.Setenv("HUM_RUNTIME_DIR", runtimeDir)
+	writeManifestCLITestFile(t, projectRoot, `version: 1
+processes:
+  zeta:
+    argv: [echo, zeta]
+  alpha:
+    argv: [echo, alpha]
+`)
+	stopShutdownStartProcess(t, server, projectRoot, "alpha", []string{"/bin/sh", "-c", "sleep 30"})
+	stopShutdownStartProcess(t, server, projectRoot, "runtime", []string{"/bin/sh", "-c", "sleep 30"})
+
+	otherRoot := filepath.Join(t.TempDir(), "other")
+	if err := os.MkdirAll(otherRoot, 0o700); err != nil {
+		t.Fatalf("create other project: %v", err)
+	}
+	stopShutdownStartProcess(t, server, otherRoot, "foreign", []string{"/bin/sh", "-c", "sleep 30"})
+
+	want := "alpha\nruntime\nzeta\n"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "first positional", args: []string{"events", "--generate-shell-completion"}},
+		{name: "additional positional", args: []string{"events", "alpha", "--generate-shell-completion"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, err := runCompletionForTest(t, tc.args...)
+			if err != nil {
+				t.Fatalf("events completion (%s): %v", tc.name, err)
+			}
+			if stdout != want || stderr != "" {
+				t.Fatalf("events completion (%s) = stdout %q stderr %q, want %q and no stderr", tc.name, stdout, stderr, want)
+			}
+		})
 	}
 }
 

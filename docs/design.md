@@ -543,9 +543,10 @@ wait --match "prompt" ──▶ input ──▶ wait --match "complete"
 ### `hum doctor`
 
 `doctor` inspects one filesystem project and rejects `--global`. In order, it checks the OS, Hum
-settings, runtime path, the manifest, environment files and protocol limits, each process and
-`ready.exec` executable with its exact cwd and environment, `ready.http`/`ready.tcp` syntax
-(`readiness_http`/`readiness_tcp`), and any existing daemon's handshake.
+settings, runtime path, the manifest (including readiness configuration such as `ready.http` and
+`ready.tcp` targets under `project.manifest`), environment files and protocol limits, each process
+and `ready.exec` executable (`ready.executable`) with its exact cwd and environment, and any
+existing daemon's handshake.
 
 - It never starts the daemon, runs argv or probes, connects to network targets, repairs files, or
   keeps state. A missing daemon is `INFO`; an incompatible or unreachable socket fails.
