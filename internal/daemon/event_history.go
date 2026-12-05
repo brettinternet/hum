@@ -59,7 +59,10 @@ type EventHistory struct {
 	mu                         *sync.Mutex
 	loaded                     bool
 	events                     []protocol.HistoryEvent
+	eventsBuf                  []protocol.HistoryEvent
 	eventSizes                 []int
+	eventSizesBuf              []int
+	eventsHead                 int
 	retainedBytes              int
 	diskEvents, diskBytes      int
 	maxEvents, maxBytes        int
@@ -117,51 +120,75 @@ func (h *EventHistory) CursorPath() string {
 	return h.cursorPath
 }
 
-func (h *EventHistory) diagnose(err error) {
+func (h *EventHistory) diagnosticCallbackLocked(err error) func() {
 	if h.diagnosed || h.diagnostic == nil {
-		return
+		return nil
 	}
 	h.diagnosed = true
 	fn := h.diagnostic
-	fn(err)
+	return func() { fn(err) }
 }
 
-func (h *EventHistory) loadLocked() error {
+func readHistoryFile(path string) ([]byte, bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, true, errors.New("history file must be a regular file")
+	}
+	if err := checkRuntimeFile(path, info); err != nil {
+		return nil, true, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	return data, true, nil
+}
+
+func (h *EventHistory) loadLocked() (func(), error) {
 	if h.loaded {
-		return h.unavailable
+		return nil, h.unavailable
 	}
 	h.loaded = true
 	if err := checkPrivateDir(h.dir); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	} else if err != nil {
 		h.unavailable = fmt.Errorf("%w: %w", ErrHistoryUnavailable, err)
-		return h.unavailable
+		return nil, h.unavailable
 	}
-	data, err := os.ReadFile(h.cursorPath)
-	cursorMissing := os.IsNotExist(err)
-	if err == nil {
+	data, cursorExists, err := readHistoryFile(h.cursorPath)
+	if err != nil {
+		h.unavailable = fmt.Errorf("%w: %w", ErrHistoryUnavailable, err)
+		return nil, h.unavailable
+	}
+	if cursorExists {
 		var mark historyCursor
 		if json.Unmarshal(data, &mark) != nil {
 			h.unavailable = ErrHistoryUnavailable
-			return h.unavailable
+			return nil, h.unavailable
 		}
 		h.floor = protocol.Cursor(mark.Cursor)
 		h.reserved = h.floor
-	} else if !cursorMissing {
-		h.unavailable = ErrHistoryUnavailable
-		return h.unavailable
 	}
-	data, err = os.ReadFile(h.eventPath)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	data, eventExists, err := readHistoryFile(h.eventPath)
 	if err != nil {
-		h.unavailable = ErrHistoryUnavailable
-		return h.unavailable
+		h.unavailable = fmt.Errorf("%w: %w", ErrHistoryUnavailable, err)
+		return nil, h.unavailable
 	}
-	if cursorMissing && len(data) != 0 {
+	if !eventExists {
+		return nil, nil
+	}
+	if !cursorExists && len(data) != 0 {
 		h.unavailable = ErrHistoryUnavailable
-		return h.unavailable
+		return nil, h.unavailable
 	}
 	// A final non-newline fragment is a torn append and is intentionally ignored.
 	// The next append rewrites the complete prefix before adding new data.
@@ -181,31 +208,27 @@ func (h *EventHistory) loadLocked() error {
 		var event protocol.HistoryEvent
 		if len(line)+1 > maxHistoryEvent || json.Unmarshal(line, &event) != nil || event.Cursor == 0 || event.Cursor <= previous || event.Cursor > h.floor || event.Kind != protocol.EventLifecycle && event.Kind != protocol.EventOperation || event.Name == "" || event.Event == "" {
 			h.discardMalformedLocked()
-			h.diagnose(errors.New("malformed event history payload"))
-			return nil
+			return h.diagnosticCallbackLocked(errors.New("malformed event history payload")), nil
 		}
 		previous = event.Cursor
 		if event.Time.IsZero() {
 			h.discardMalformedLocked()
-			h.diagnose(errors.New("malformed event history timestamp"))
-			return nil
+			return h.diagnosticCallbackLocked(errors.New("malformed event history timestamp")), nil
 		}
 		h.diskEvents++
 		h.diskBytes += len(line) + 1
-		h.events = append(h.events, event)
-		h.eventSizes = append(h.eventSizes, len(line)+1)
-		h.retainedBytes += len(line) + 1
+		h.appendEventLocked(event, len(line)+1)
 		h.trimLocked()
 	}
 	if scanner.Err() != nil {
 		h.unavailable = ErrHistoryUnavailable
-		return h.unavailable
+		return nil, h.unavailable
 	}
 	// A live writer's unused reservation is not history. Reporting only durable
 	// events keeps a daemonless reader from handing out a cursor that the writer
 	// will later assign.
 	h.highwater = previous
-	return nil
+	return nil, nil
 }
 
 // CloseWriter rejects later appends and persists the exact last assigned
@@ -244,18 +267,64 @@ func (h *EventHistory) cursorBound() protocol.Cursor {
 // mark may have been discarded, so reads report the gap as truncated.
 func (h *EventHistory) discardMalformedLocked() {
 	h.malformed = true
-	h.events, h.eventSizes, h.retainedBytes = nil, nil, 0
+	h.events, h.eventsBuf = nil, nil
+	h.eventSizes, h.eventSizesBuf = nil, nil
+	h.eventsHead, h.retainedBytes = 0, 0
 	h.diskEvents, h.diskBytes = 0, 0
 	h.highwater = h.floor
 }
 
+func (h *EventHistory) appendEventLocked(event protocol.HistoryEvent, size int) {
+	if (len(h.events) == cap(h.events) || len(h.eventSizes) == cap(h.eventSizes)) && h.eventsHead > 0 {
+		h.compactLocked()
+	}
+	h.events = append(h.events, event)
+	h.eventSizes = append(h.eventSizes, size)
+	h.retainedBytes += size
+	if cap(h.events) > cap(h.eventsBuf) {
+		h.eventsBuf = h.events[:cap(h.events)]
+		h.eventsHead = 0
+	}
+	if cap(h.eventSizes) > cap(h.eventSizesBuf) {
+		h.eventSizesBuf = h.eventSizes[:cap(h.eventSizes)]
+	}
+}
+
+func (h *EventHistory) compactLocked() {
+	if h.eventsHead == 0 {
+		return
+	}
+	n := len(h.events)
+	if cap(h.eventsBuf) >= n {
+		copy(h.eventsBuf, h.events)
+		clear(h.eventsBuf[n:min(cap(h.eventsBuf), h.eventsHead+n)])
+		h.events = h.eventsBuf[:n]
+	}
+	if cap(h.eventSizesBuf) >= n {
+		copy(h.eventSizesBuf, h.eventSizes)
+		clear(h.eventSizesBuf[n:min(cap(h.eventSizesBuf), h.eventsHead+n)])
+		h.eventSizes = h.eventSizesBuf[:n]
+	}
+	h.eventsHead = 0
+}
+
 // trimLocked keeps the visible window bounded while the disk can use its slack.
 func (h *EventHistory) trimLocked() {
-	for len(h.events) > h.maxEvents || h.retainedBytes > h.maxBytes {
+	if h.eventsBuf == nil && cap(h.events) > 0 {
+		h.eventsBuf = h.events[:cap(h.events)]
+	}
+	if h.eventSizesBuf == nil && cap(h.eventSizes) > 0 {
+		h.eventSizesBuf = h.eventSizes[:cap(h.eventSizes)]
+	}
+	for len(h.events) > 0 && (len(h.events) > h.maxEvents || h.retainedBytes > h.maxBytes) {
 		h.retainedBytes -= h.eventSizes[0]
 		h.events[0] = protocol.HistoryEvent{}
 		h.events = h.events[1:]
 		h.eventSizes = h.eventSizes[1:]
+		h.eventsHead++
+	}
+	if h.eventsHead > 0 && (len(h.events) == 0 || h.eventsHead >= cap(h.eventsBuf)/2 || h.eventsHead >= cap(h.eventSizesBuf)/2) {
+		h.compactLocked()
 	}
 }
 
@@ -276,7 +345,10 @@ func historyWriteAtomic(path string, data []byte) error {
 	}
 	tmp := f.Name()
 	defer os.Remove(tmp)
-	if err = f.Chmod(0600); err == nil {
+	if err = secureNewArtifact(tmp); err == nil {
+		err = f.Chmod(0600)
+	}
+	if err == nil {
 		_, err = f.Write(data)
 	}
 	if err == nil {
@@ -334,75 +406,148 @@ func boundedEvent(event protocol.HistoryEvent) (protocol.HistoryEvent, []byte, e
 	return event, data, nil
 }
 
+func openHistoryAppend(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err == nil {
+		if secErr := secureNewArtifact(path); secErr != nil {
+			_ = file.Close()
+			return nil, secErr
+		}
+		if chmodErr := file.Chmod(0o600); chmodErr != nil {
+			_ = file.Close()
+			return nil, chmodErr
+		}
+		return file, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	info, statErr := os.Lstat(path)
+	if statErr != nil {
+		return nil, statErr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: history file must be a regular file", ErrHistoryUnavailable)
+	}
+	file, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if chmodErr := file.Chmod(0o600); chmodErr != nil {
+		_ = file.Close()
+		return nil, chmodErr
+	}
+	if runtime.GOOS == "windows" {
+		if secErr := secureNewArtifact(path); secErr != nil {
+			_ = file.Close()
+			return nil, secErr
+		}
+	}
+	return file, nil
+}
+
 // Append assigns the next cursor and durably records event. On a write error,
 // the operation is returned as failed; assigned cursors are never reused.
 func (h *EventHistory) Append(event protocol.HistoryEvent) (protocol.HistoryEvent, error) {
-	if h == nil {
-		return event, ErrHistoryUnavailable
+	appended, err := h.AppendBatch([]protocol.HistoryEvent{event})
+	if err != nil || len(appended) == 0 {
+		return event, err
 	}
+	return appended[0], nil
+}
+
+// AppendBatch assigns sequential cursors and durably records events in a
+// single file sync. On a write error, the operation is returned as failed;
+// assigned cursors are never reused.
+func (h *EventHistory) AppendBatch(events []protocol.HistoryEvent) ([]protocol.HistoryEvent, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	if h == nil {
+		return nil, ErrHistoryUnavailable
+	}
+	var emitDiag func()
+	defer func() {
+		if emitDiag != nil {
+			emitDiag()
+		}
+	}()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.loadLocked(); err != nil {
-		return event, err
+	var err error
+	if emitDiag, err = h.loadLocked(); err != nil {
+		return nil, err
 	}
-	if err := h.ensureDir(); err != nil {
-		return event, err
+	if err = h.ensureDir(); err != nil {
+		return nil, err
 	}
 	if h.writerClosed {
-		return event, ErrHistoryUnavailable
+		return nil, ErrHistoryUnavailable
 	}
-	event.Cursor = h.cursorBound() + 1
-	if event.Cursor == 0 {
-		return event, ErrHistoryUnavailable
+	base := h.cursorBound()
+	bounded := make([]protocol.HistoryEvent, len(events))
+	lines := make([][]byte, len(events))
+	batchBytes := 0
+	for i, event := range events {
+		cursor := base + protocol.Cursor(i+1)
+		if cursor <= base {
+			return nil, ErrHistoryUnavailable
+		}
+		event.Cursor = cursor
+		item, line, boundErr := boundedEvent(event)
+		if boundErr != nil {
+			return nil, boundErr
+		}
+		bounded[i] = item
+		lines[i] = line
+		batchBytes += len(line)
 	}
-	bounded, line, err := boundedEvent(event)
-	if err != nil {
-		return event, err
-	}
+	lastCursor := bounded[len(bounded)-1].Cursor
 	// Reserve ahead of the payload. A restart begins at the persisted mark,
 	// skipping unused cursors in the block rather than reusing them.
-	if event.Cursor > h.reserved {
-		reserved := event.Cursor + historyCursorBlock - 1
-		if reserved < event.Cursor {
+	if lastCursor > h.reserved {
+		reserved := lastCursor + historyCursorBlock - 1
+		if reserved < lastCursor {
 			reserved = ^protocol.Cursor(0)
 		}
 		mark, marshalErr := json.Marshal(historyCursor{Cursor: uint64(reserved)})
 		if marshalErr != nil {
-			return event, marshalErr
+			return nil, marshalErr
 		}
 		if err = historyWriteAtomic(h.cursorPath, mark); err != nil {
-			return event, err
+			return nil, err
 		}
 		h.reserved = reserved
 		h.markWrites++
 	}
-	h.highwater = event.Cursor
+	h.highwater = lastCursor
 
-	// Only publish the new event and trim the window after the payload is durable.
-	rewrite := h.malformed || h.needsRewrite || h.diskEvents+1 > 2*h.maxEvents || h.diskBytes+len(line) > 2*h.maxBytes
+	// Only publish the new events and trim the window after the payload is durable.
+	rewrite := h.malformed || h.needsRewrite || h.diskEvents+len(bounded) > 2*h.maxEvents || h.diskBytes+batchBytes > 2*h.maxBytes
 	if rewrite {
-		// Write the window trimLocked will retain once the event is published.
-		drop, bytes := 0, h.retainedBytes+len(line)
-		for len(h.events)+1-drop > h.maxEvents || bytes > h.maxBytes {
+		// Write the window trimLocked will retain once the events are published.
+		drop, bytes := 0, h.retainedBytes+batchBytes
+		total := len(h.events) + len(bounded)
+		for drop < total && (total-drop > h.maxEvents || bytes > h.maxBytes) {
 			if drop < len(h.eventSizes) {
 				bytes -= h.eventSizes[drop]
 			} else {
-				bytes -= len(line)
+				bytes -= len(lines[drop-len(h.eventSizes)])
 			}
 			drop++
 		}
-		payload := make([]byte, 0, bytes)
+		payload := make([]byte, 0, max(0, bytes))
 		count := 0
 		for _, item := range h.events[min(drop, len(h.events)):] {
 			encoded, marshalErr := json.Marshal(item)
 			if marshalErr != nil {
-				return event, marshalErr
+				return nil, marshalErr
 			}
 			payload = append(payload, encoded...)
 			payload = append(payload, '\n')
 			count++
 		}
-		if drop <= len(h.events) {
+		for _, line := range lines[max(0, drop-len(h.events)):] {
 			payload = append(payload, line...)
 			count++
 		}
@@ -413,9 +558,13 @@ func (h *EventHistory) Append(event protocol.HistoryEvent) (protocol.HistoryEven
 			h.malformed, h.needsRewrite = false, false
 		}
 	} else {
-		file, openErr := os.OpenFile(h.eventPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		payload := make([]byte, 0, batchBytes)
+		for _, line := range lines {
+			payload = append(payload, line...)
+		}
+		file, openErr := openHistoryAppend(h.eventPath)
 		if openErr == nil {
-			_, openErr = file.Write(line)
+			_, openErr = file.Write(payload)
 			if openErr == nil {
 				openErr = file.Sync()
 			}
@@ -428,19 +577,19 @@ func (h *EventHistory) Append(event protocol.HistoryEvent) (protocol.HistoryEven
 			err = openErr
 		}
 		if err == nil {
-			h.diskEvents++
-			h.diskBytes += len(line)
+			h.diskEvents += len(bounded)
+			h.diskBytes += len(payload)
 		}
 	}
 	if err != nil {
 		// The cursor was reserved even if the payload failed. A retry must
 		// replace any partial line before writing another event.
 		h.needsRewrite = true
-		return event, err
+		return nil, err
 	}
-	h.events = append(h.events, bounded)
-	h.eventSizes = append(h.eventSizes, len(line))
-	h.retainedBytes += len(line)
+	for i, item := range bounded {
+		h.appendEventLocked(item, len(lines[i]))
+	}
 	h.trimLocked()
 	return bounded, nil
 }
@@ -450,9 +599,16 @@ func (h *EventHistory) Read(names []string, since time.Time, kinds []protocol.Ev
 	if h == nil {
 		return HistoryPage{}, ErrHistoryUnavailable
 	}
+	var emitDiag func()
+	defer func() {
+		if emitDiag != nil {
+			emitDiag()
+		}
+	}()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.loadLocked(); err != nil {
+	var err error
+	if emitDiag, err = h.loadLocked(); err != nil {
 		return HistoryPage{}, err
 	}
 	if tail <= 0 {
@@ -578,9 +734,19 @@ func eventFailed(event protocol.HistoryEvent) bool {
 func NewOperationID() string { return app.NewSessionID() }
 
 func (h *EventHistory) HighWater() (protocol.Cursor, error) {
+	if h == nil {
+		return 0, ErrHistoryUnavailable
+	}
+	var emitDiag func()
+	defer func() {
+		if emitDiag != nil {
+			emitDiag()
+		}
+	}()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if err := h.loadLocked(); err != nil {
+	var err error
+	if emitDiag, err = h.loadLocked(); err != nil {
 		return 0, err
 	}
 	return h.highwater, nil

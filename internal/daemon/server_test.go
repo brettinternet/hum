@@ -595,3 +595,86 @@ func TestShutdownRacingStartAndRestartLeavesNoOrphans(t *testing.T) {
 		})
 	}
 }
+
+func TestHistoryWriterShutdownStopsCleanlyAndIgnoresLateEvents(t *testing.T) {
+	t.Parallel()
+
+	for _, viaShutdown := range []bool{false, true} {
+		name := "close"
+		if viaShutdown {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runtimeDir := shortRuntimeDir(t)
+			root := t.TempDir()
+			server, err := NewServer(Config{RuntimeDir: runtimeDir})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Queue a burst of contiguous events and verify barrier ordering.
+			for i := range 12 {
+				server.recordLifecycle(app.LifecycleEvent{
+					Scope: protocol.ScopeProject,
+					Root:  root,
+					Cwd:   root,
+					Name:  fmt.Sprintf("svc-%d", i),
+					Event: "launch",
+					Time:  time.Now().UTC(),
+				})
+			}
+			server.flushHistoryEvents()
+
+			// Queue one more event right before shutdown to verify final drain.
+			server.recordLifecycle(app.LifecycleEvent{
+				Scope: protocol.ScopeProject,
+				Root:  root,
+				Cwd:   root,
+				Name:  "final",
+				Event: "exit",
+				Time:  time.Now().UTC(),
+			})
+
+			if viaShutdown {
+				if err := server.Shutdown(context.Background(), true); err != nil {
+					t.Fatalf("Shutdown failed: %v", err)
+				}
+			} else {
+				if err := server.Close(); err != nil {
+					t.Fatalf("Close failed: %v", err)
+				}
+			}
+
+			// writeHistoryEvents must have exited before Close/Shutdown returned.
+			select {
+			case <-server.eventWriterDone:
+			default:
+				t.Fatal("writeHistoryEvents goroutine did not exit on server shutdown")
+			}
+
+			// Late lifecycle events and flushes after shutdown must neither panic nor block.
+			for range cap(server.eventQueue) + 64 {
+				server.recordLifecycle(app.LifecycleEvent{
+					Scope: protocol.ScopeProject,
+					Root:  root,
+					Cwd:   root,
+					Name:  "late",
+					Event: "exit",
+					Time:  time.Now().UTC(),
+				})
+			}
+			server.flushHistoryEvents()
+
+			// Pre-shutdown events must have been durably persisted.
+			loaded := NewEventHistory(runtimeDir, protocol.ScopeProject, root)
+			page, err := loaded.Read(nil, time.Time{}, nil, false, nil, 50, nil, 0)
+			if err != nil {
+				t.Fatalf("Read after shutdown failed: %v", err)
+			}
+			if len(page.Events) != 13 {
+				t.Fatalf("persisted event count = %d, want 13", len(page.Events))
+			}
+		})
+	}
+}
