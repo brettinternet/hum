@@ -91,7 +91,8 @@ fi
 mkdir "$tmp_dir/extract" || fail 'could not prepare archive extraction'
 tar -xzf "$archive_path" -C "$tmp_dir/extract" hum \
   || fail "could not extract hum from $archive"
-[ -f "$tmp_dir/extract/hum" ] || fail "archive does not contain a regular hum executable"
+[ -f "$tmp_dir/extract/hum" ] && [ ! -L "$tmp_dir/extract/hum" ] \
+  || fail "archive does not contain a regular hum executable"
 
 mkdir -p "$install_dir" || fail "could not create install directory: $install_dir"
 staged_target=$(mktemp "$install_dir/.hum-install.XXXXXX") \

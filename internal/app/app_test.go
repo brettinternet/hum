@@ -5497,3 +5497,45 @@ func TestGetReportsEnvironmentChangedUntilRestart(t *testing.T) {
 		t.Fatal("restart did not adopt the new fingerprint")
 	}
 }
+
+func TestStartInvalidTTYSizeLeavesNoDormantRecord(t *testing.T) {
+	root := makeProject(t, false)
+	s := testSupervisor(t, Options{})
+
+	if _, err := s.Start(StartRequest{
+		Name:    "bad-tty",
+		Root:    root,
+		Cwd:     root,
+		Argv:    []string{"echo", "hi"},
+		TTY:     true,
+		TTYSize: &TTYSize{Columns: 0, Rows: 24},
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Start with invalid TTYSize error = %v, want ErrInvalidRequest", err)
+	}
+	items, err := s.List(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("List after failed Start(invalid TTYSize) = %#v, want empty", items)
+	}
+	if _, err := s.Get(root, "bad-tty"); !errors.Is(err, ErrProcessNotFound) {
+		t.Fatalf("Get after failed Start(invalid TTYSize) error = %v, want ErrProcessNotFound", err)
+	}
+
+	if _, err := s.Start(StartRequest{
+		Name: "bad-argv",
+		Root: root,
+		Cwd:  root,
+		Argv: []string{""},
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Start with empty argv[0] error = %v, want ErrInvalidRequest", err)
+	}
+	items, err = s.List(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("List after failed Start(empty argv[0]) = %#v, want empty", items)
+	}
+}

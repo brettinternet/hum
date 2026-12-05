@@ -32,21 +32,25 @@ const (
 	// followerDrainGrace bounds how long a follower may take to accept the
 	// final shutdown events before its transport is abandoned.
 	followerDrainGrace = 2 * time.Second
+	// defaultHandshakeTimeout bounds how long a newly accepted client may take
+	// to send its initial hello request before the server closes the socket.
+	defaultHandshakeTimeout = 5 * time.Second
 )
 
 // Server owns one app.Supervisor and exposes it over one private Unix socket.
 // Managed processes are intentionally not children of any request handler:
 // closing a client connection only cancels that request's response stream.
 type Server struct {
-	owner          *runtimeOwner
-	paths          RuntimePaths
-	listener       net.Listener
-	supervisor     *app.Supervisor
-	version        int
-	maxLine        int
-	log            *boundedLog
-	warnings       []protocol.StartupWarning
-	unresolvedDone chan struct{}
+	owner            *runtimeOwner
+	paths            RuntimePaths
+	listener         net.Listener
+	supervisor       *app.Supervisor
+	version          int
+	maxLine          int
+	handshakeTimeout time.Duration
+	log              *boundedLog
+	warnings         []protocol.StartupWarning
+	unresolvedDone   chan struct{}
 
 	projectsMu sync.Mutex
 	projects   map[string]struct{}
@@ -79,6 +83,10 @@ type Server struct {
 	followers         sync.WaitGroup
 	closing           chan struct{}
 	unresolvedOnce    sync.Once
+
+	connsMu     sync.Mutex
+	conns       map[net.Conn]struct{}
+	connsClosed bool
 }
 
 // NewServer creates a listener, claims runtime ownership, and constructs the
@@ -149,23 +157,25 @@ func NewServer(cfg Config) (*Server, error) {
 		projects[item.Root] = struct{}{}
 	}
 	server := &Server{
-		owner:          owner,
-		paths:          paths,
-		listener:       listener,
-		supervisor:     supervisor,
-		version:        version,
-		maxLine:        maxLine,
-		log:            log,
-		projects:       projects,
-		eventOps:       make(map[string]eventOperation),
-		histories:      make(map[string]*EventHistory),
-		eventQueue:     make(chan queuedHistoryEvent, 1024),
-		serveDone:      make(chan struct{}),
-		ready:          make(chan struct{}),
-		shutdownDone:   make(chan struct{}),
-		closing:        make(chan struct{}),
-		warnings:       append([]protocol.StartupWarning(nil), warnings...),
-		unresolvedDone: make(chan struct{}),
+		owner:            owner,
+		paths:            paths,
+		listener:         listener,
+		supervisor:       supervisor,
+		version:          version,
+		maxLine:          maxLine,
+		handshakeTimeout: defaultHandshakeTimeout,
+		log:              log,
+		projects:         projects,
+		eventOps:         make(map[string]eventOperation),
+		histories:        make(map[string]*EventHistory),
+		eventQueue:       make(chan queuedHistoryEvent, 1024),
+		serveDone:        make(chan struct{}),
+		ready:            make(chan struct{}),
+		shutdownDone:     make(chan struct{}),
+		closing:          make(chan struct{}),
+		warnings:         append([]protocol.StartupWarning(nil), warnings...),
+		unresolvedDone:   make(chan struct{}),
+		conns:            make(map[net.Conn]struct{}),
 	}
 	go server.writeHistoryEvents()
 	supervisor.SetLifecycleHook(server.recordLifecycle)
@@ -406,6 +416,7 @@ func (s *Server) shutdown(force bool) error {
 	close(s.closing)
 	s.followers.Wait()
 	_ = s.listener.Close()
+	s.closeActiveConns()
 	if err := s.owner.cleanup(); err != nil {
 		shutdownErr = errors.Join(shutdownErr, err)
 	}
@@ -515,8 +526,42 @@ func (s *Server) listProcessesScoped(cwd, scope string, all, includeCompleted bo
 	return items, nil
 }
 
+func (s *Server) trackConn(conn net.Conn) bool {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.connsClosed {
+		return false
+	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	s.connsMu.Lock()
+	delete(s.conns, conn)
+	s.connsMu.Unlock()
+}
+
+func (s *Server) closeActiveConns() {
+	s.connsMu.Lock()
+	s.connsClosed = true
+	conns := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+		delete(s.conns, conn)
+	}
+	s.connsMu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
 func (s *Server) serveConn(conn net.Conn) {
 	defer conn.Close()
+	if !s.trackConn(conn) {
+		return
+	}
+	defer s.untrackConn(conn)
 	if err := verifyPeer(conn); err != nil {
 		s.Logf("hum serve: rejected connection: %v\n", err)
 		return
@@ -525,11 +570,20 @@ func (s *Server) serveConn(conn net.Conn) {
 	defer cancel()
 	decoder := protocol.NewDecoder(conn, defaultWireMaxLine)
 	encoder := protocol.NewEncoder(conn, defaultWireMaxLine)
+	handshakeTimeout := s.handshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	first, err := decoder.DecodeRequest()
 	if err != nil {
-		_ = writeProtocolError(encoder, protocol.OpHello, err)
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			_ = writeProtocolError(encoder, protocol.OpHello, err)
+		}
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 	if first.Op != protocol.OpHello || first.Hello == nil {
 		_ = writeProtocolError(encoder, protocol.OpHello, errors.New("first request must be hello"))
 		return
@@ -560,6 +614,11 @@ func (s *Server) serveConn(conn net.Conn) {
 			continue
 		}
 		shutdownResponseRegistered := protocolReq.Op == protocol.OpShutdown && s.registerShutdownResponse()
+		if shutdownResponseRegistered {
+			// Keep the shutdown caller's transport open until its response is
+			// written; closeActiveConns closes all other tracked connections.
+			s.untrackConn(conn)
+		}
 		if protocolReq.Op == protocol.OpFollow {
 			s.handleFollow(ctx, conn, encoder, *protocolReq.Follow)
 			return
@@ -582,6 +641,9 @@ func (s *Server) serveConn(conn net.Conn) {
 		}
 		if shutdownResponseRegistered {
 			s.shutdownResponses.Done()
+			if !terminal && !s.trackConn(conn) {
+				return
+			}
 		}
 		if writeErr != nil || terminal {
 			return

@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,4 +185,105 @@ func TestSinceProtocolVersionNegotiation(t *testing.T) {
 	if err := server.Wait(); err != nil {
 		t.Fatalf("legacy daemon wait: %v", err)
 	}
+}
+
+func TestStalledHandshakeTimeoutAndIdleShutdown(t *testing.T) {
+	t.Parallel()
+
+	newServerWithTimeout := func(t *testing.T, timeout time.Duration) *Server {
+		t.Helper()
+		server, err := NewServer(Config{
+			RuntimeDir: shortRuntimeDir(t),
+			StopGrace:  20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.handshakeTimeout = timeout
+		go func() { _ = server.Serve(context.Background()) }()
+		readyCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := server.WaitReady(readyCtx); err != nil {
+			_ = server.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = server.Close() })
+		return server
+	}
+
+	t.Run("stalled handshake closed on timeout", func(t *testing.T) {
+		t.Parallel()
+		server := newServerWithTimeout(t, 50*time.Millisecond)
+		conn, err := dialRuntime(context.Background(), server.Paths().Socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		// Never send hello; the server must close the connection promptly.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [1]byte
+		n, readErr := conn.Read(buf[:])
+		if n != 0 || !errors.Is(readErr, io.EOF) {
+			t.Fatalf("stalled client read = (%d, %v), want (0, io.EOF)", n, readErr)
+		}
+	})
+
+	t.Run("idle connection closed on shutdown after handshake deadline cleared", func(t *testing.T) {
+		t.Parallel()
+		server := newServerWithTimeout(t, 50*time.Millisecond)
+
+		// Complete hello on a raw connection, then remain idle.
+		idleConn, err := dialRuntime(context.Background(), server.Paths().Socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer idleConn.Close()
+		enc := protocol.NewEncoder(idleConn, defaultWireMaxLine)
+		dec := protocol.NewDecoder(idleConn, defaultWireMaxLine)
+		if err := enc.EncodeRequest(protocol.HelloRequest{Op: protocol.OpHello, Version: protocol.Version}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dec.DecodeResponse(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait past the handshake timeout and prove a normal steady-state
+		// request still succeeds (the read deadline was cleared after hello).
+		time.Sleep(80 * time.Millisecond)
+		if err := enc.EncodeRequest(protocol.NewListRequest(t.TempDir(), false, false)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dec.DecodeResponse(); err != nil {
+			t.Fatalf("post-handshake request after timeout elapsed: %v", err)
+		}
+
+		// Leave idleConn open between requests and shut down via another client.
+		readDone := make(chan error, 1)
+		go func() {
+			var buf [1]byte
+			_, err := idleConn.Read(buf[:])
+			readDone <- err
+		}()
+
+		client, err := Dial(context.Background(), server.Paths().Socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		if err := client.Shutdown(context.Background(), protocol.NewShutdownRequest(false)); err != nil {
+			t.Fatalf("shutdown via second client: %v", err)
+		}
+		if err := server.Wait(); err != nil {
+			t.Fatalf("server wait: %v", err)
+		}
+		select {
+		case err := <-readDone:
+			if err == nil {
+				t.Fatal("idle connection read succeeded unexpectedly after shutdown")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("idle connection was not closed on server shutdown")
+		}
+	})
 }

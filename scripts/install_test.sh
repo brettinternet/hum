@@ -243,6 +243,12 @@ fault_case() {
       printf 'not an archive\n' >"$case_dir/$archive_name"
       printf '%s  ./%s\n' "$(host_sha "$case_dir/$archive_name")" "$archive_name" >"$case_dir/checksums.txt"
       ;;
+    symlink)
+      rm -f "$case_dir/fixture/hum"
+      ln -s /bin/sh "$case_dir/fixture/hum"
+      tar -C "$case_dir/fixture" -czf "$case_dir/$archive_name" hum extra
+      printf '%s  ./%s\n' "$(host_sha "$case_dir/$archive_name")" "$archive_name" >"$case_dir/checksums.txt"
+      ;;
     missing-tool) ;;
   esac
   export STUB_FAIL
@@ -250,6 +256,9 @@ fault_case() {
   export STUB_ARCHIVE_NAME
   if run_installer "$case_dir" env HUM_VERSION=0.9.0; then
     fail "$mode unexpectedly succeeded"
+  fi
+  if [ "$mode" = symlink ]; then
+    grep -q 'regular hum executable' "$case_dir/stderr" || fail "symlink failed for unexpected reason: $(cat "$case_dir/stderr")"
   fi
   cmp "$case_dir/original" "$case_dir/install/hum" >/dev/null || fail "$mode changed the existing target"
   if find "$case_dir/tmp" -mindepth 1 -print -quit | grep -q .; then
@@ -265,6 +274,7 @@ fault_case missing-entry
 fault_case mismatch
 fault_case download
 fault_case malformed
+fault_case symlink
 fault_case missing-tool
 
 printf 'All installer tests passed.\n'

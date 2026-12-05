@@ -2157,11 +2157,25 @@ func (s *Supervisor) Start(req StartRequest) (Process, error) {
 		return Process{}, fmt.Errorf("%w: stale automatic relaunch", ErrSupervisorClosed)
 	}
 	var inputToClose *InputLease
-	if rec == nil {
-		if len(req.Argv) == 0 || req.Argv[0] == "" {
+	if len(req.Argv) != 0 {
+		if req.Argv[0] == "" {
 			s.mu.Unlock()
 			return Process{}, fmt.Errorf("%w: argv must not be empty", ErrInvalidRequest)
 		}
+		if req.TTYSize != nil {
+			if err := validateTTYSize(*req.TTYSize); err != nil {
+				s.mu.Unlock()
+				return Process{}, err
+			}
+		}
+	} else if rec == nil {
+		s.mu.Unlock()
+		return Process{}, fmt.Errorf("%w: argv must not be empty", ErrInvalidRequest)
+	} else if len(rec.argv) == 0 {
+		s.mu.Unlock()
+		return Process{}, fmt.Errorf("%w: retained launch specification is empty", ErrInvalidRequest)
+	}
+	if rec == nil {
 		store, storeErr := output.NewStore(s.outputLimits)
 		if storeErr != nil {
 			s.mu.Unlock()
@@ -2190,10 +2204,6 @@ func (s *Supervisor) Start(req StartRequest) (Process, error) {
 		rec.automaticCurrent = false
 	}
 	if len(req.Argv) != 0 {
-		if req.Argv[0] == "" {
-			s.mu.Unlock()
-			return Process{}, fmt.Errorf("%w: argv must not be empty", ErrInvalidRequest)
-		}
 		rec.cwd = requestCwd
 		rec.source = req.Source
 		rec.argv = append([]string(nil), req.Argv...)
@@ -2216,10 +2226,6 @@ func (s *Supervisor) Start(req StartRequest) (Process, error) {
 		}
 		if req.TTYSize != nil {
 			size := *req.TTYSize
-			if err := validateTTYSize(size); err != nil {
-				s.mu.Unlock()
-				return Process{}, err
-			}
 			rec.ttySize = &size
 		}
 		if !req.TTY && rec.input != nil {
@@ -2232,9 +2238,6 @@ func (s *Supervisor) Start(req StartRequest) (Process, error) {
 			rec.ttySize = nil
 			inputToClose.close()
 		}
-	} else if len(rec.argv) == 0 {
-		s.mu.Unlock()
-		return Process{}, fmt.Errorf("%w: retained launch specification is empty", ErrInvalidRequest)
 	}
 	store := rec.store
 	argv := append([]string(nil), rec.argv...)
