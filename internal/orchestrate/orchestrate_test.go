@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1393,4 +1394,52 @@ func TestEnsureKeepsEnvironmentChangedProcess(t *testing.T) {
 	if err != nil || !settled.EnvironmentChanged || settled.Guidance != "hum restart web" {
 		t.Fatalf("settled=%#v err=%v, want readiness to keep the warning", settled, err)
 	}
+}
+
+func TestOrderRestartTargets(t *testing.T) {
+	defs := []Definition{
+		{Name: "web", After: []string{"api"}},
+		{Name: "api", After: []string{"db"}},
+		{Name: "db"},
+		{Name: "worker", After: []string{"db"}},
+	}
+
+	t.Run("topological order with ad-hoc suffix", func(t *testing.T) {
+		plan := OrderRestartTargets(defs, []string{"z-adhoc", "web", "a-adhoc", "worker", "db", "api", "api"})
+		wantOrder := []string{"db", "api", "web", "worker", "a-adhoc", "z-adhoc"}
+		if !slices.Equal(plan.Order, wantOrder) {
+			t.Fatalf("Order = %v, want %v", plan.Order, wantOrder)
+		}
+		if !plan.HasInternalAfter {
+			t.Fatal("HasInternalAfter = false, want true")
+		}
+		if !slices.Equal(plan.Prerequisites["web"], []string{"api", "db"}) {
+			t.Fatalf("web prereqs = %v, want [api db]", plan.Prerequisites["web"])
+		}
+	})
+
+	t.Run("transitive after edge when intermediate unselected", func(t *testing.T) {
+		plan := OrderRestartTargets(defs, []string{"web", "db"})
+		wantOrder := []string{"db", "web"}
+		if !slices.Equal(plan.Order, wantOrder) {
+			t.Fatalf("Order = %v, want %v", plan.Order, wantOrder)
+		}
+		if !plan.HasInternalAfter {
+			t.Fatal("HasInternalAfter = false, want true")
+		}
+		if !slices.Equal(plan.Prerequisites["web"], []string{"db"}) {
+			t.Fatalf("web prereqs = %v, want [db]", plan.Prerequisites["web"])
+		}
+	})
+
+	t.Run("no internal after edges among selected subset", func(t *testing.T) {
+		plan := OrderRestartTargets(defs, []string{"web", "worker"})
+		wantOrder := []string{"web", "worker"}
+		if !slices.Equal(plan.Order, wantOrder) {
+			t.Fatalf("Order = %v, want %v", plan.Order, wantOrder)
+		}
+		if plan.HasInternalAfter {
+			t.Fatal("HasInternalAfter = true, want false")
+		}
+	})
 }

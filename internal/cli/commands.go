@@ -297,12 +297,14 @@ func newCLICommands(version, commit, buildTime string, writer, errWriter io.Writ
 		},
 		{
 			Name:          "restart",
-			Usage:         "restart named processes",
-			UsageText:     "hum restart NAME... [--no-wait] [--timeout DURATION] [--json]",
-			ArgsUsage:     "NAME...",
+			Usage:         "restart processes",
+			UsageText:     "hum restart (NAME... | --all | --changed) [--no-wait] [--timeout DURATION] [--json]",
+			ArgsUsage:     "[NAME...]",
 			ShellComplete: completeProcessNames,
-			Description:   "Stop and relaunch named processes using their current definitions. Use this after changing a process command or environment. Exit codes: 0 success; exit 1 for request or validation error; exit 2 for readiness timeout; exit 3 for exited before readiness.\n\nExamples:\n  hum restart api",
+			Description:   "Stop and relaunch processes using their current definitions. Pass names, --all for every active process, or --changed for active processes whose definition or environment changed. Exit codes: 0 success; exit 1 for request or validation error; exit 2 for readiness timeout; exit 3 for exited before readiness.\n\nExamples:\n  hum restart api\n  hum restart --changed\n  hum restart --all",
 			Flags: []urfavecli.Flag{
+				&urfavecli.BoolFlag{Name: "all", DefaultText: "false", Usage: "restart every active process in the selected scope"},
+				&urfavecli.BoolFlag{Name: "changed", DefaultText: "false", Usage: "restart active manifest processes whose definition or environment changed"},
 				&urfavecli.BoolFlag{Name: "no-wait", DefaultText: "false", Usage: "return after spawn; default waits for readiness"},
 				&urfavecli.StringFlag{Name: "timeout", Aliases: []string{"t"}, Usage: "readiness limit; omit for the manifest timeout"},
 				&urfavecli.BoolFlag{Name: "json", Aliases: []string{"j"}, DefaultText: "false", Usage: "write JSON; default is human-readable output"},

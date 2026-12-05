@@ -800,10 +800,36 @@ func aggregateRestartExit(results []restartOutputResult) error {
 	return nil
 }
 
+func renderNothingToRestart(writer io.Writer, asJSON bool) error {
+	if asJSON {
+		return nil
+	}
+	_, err := fmt.Fprintln(writer, "Nothing to restart.")
+	return err
+}
+
+func hasFailedPrerequisite(prerequisites []string, failed map[string]bool) bool {
+	for _, prerequisite := range prerequisites {
+		if failed[prerequisite] {
+			return true
+		}
+	}
+	return false
+}
+
 func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildTime string, writer io.Writer) error {
 	names := cmd.Args().Slice()
-	if len(names) == 0 {
-		return newCLIUsageError(errors.New("restart requires at least one process name"))
+	all := cmd.Bool("all")
+	changed := cmd.Bool("changed")
+	bulk := all || changed
+	if all && changed {
+		return newCLIUsageError(errors.New("restart accepts --all or --changed, not both"))
+	}
+	if bulk && len(names) != 0 {
+		return newCLIUsageError(errors.New("restart accepts process names or --all/--changed, not both"))
+	}
+	if !bulk && len(names) == 0 {
+		return newCLIUsageError(errors.New("restart requires at least one process name, --all, or --changed"))
 	}
 	ctx = nonNilContext(ctx)
 	timeoutOverride, err := manifestTimeoutOverride(cmd)
@@ -814,6 +840,9 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 	if err != nil {
 		return err
 	}
+	if changed && selection.scope == "global" {
+		return newCLIUsageError(errors.New("restart --changed is not supported with --global"))
+	}
 	cwd := selection.cwd
 	manifest := manifestState{byName: make(map[string]project.Definition)}
 	if selection.scope != "global" {
@@ -823,13 +852,18 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 		}
 	}
 	manifest.selector = selection.selector
-	if err := prepareManifestEnvironments(&manifest, names, os.Environ(), false); err != nil {
-		return err
+	if changed && manifest.missing {
+		return projectGuidanceError(&project.ManifestMissingError{Start: manifest.missingStart, Root: manifest.root}, manifest.selector)
 	}
-	for _, name := range names {
-		if definition, ok := manifest.byName[name]; ok {
-			if err := validateTTYRequest(definition.TTY); err != nil {
-				return fmt.Errorf("process %q: %w", name, err)
+	if !bulk {
+		if err := prepareManifestEnvironments(&manifest, names, os.Environ(), false); err != nil {
+			return err
+		}
+		for _, name := range names {
+			if definition, ok := manifest.byName[name]; ok {
+				if err := validateTTYRequest(definition.TTY); err != nil {
+					return fmt.Errorf("process %q: %w", name, err)
+				}
 			}
 		}
 	}
@@ -840,6 +874,9 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 	client, err := daemonClient(ctx, cfg)
 	if err != nil {
 		if daemonUnavailable(err) {
+			if bulk {
+				return renderNothingToRestart(writer, cmd.Bool("json"))
+			}
 			if manifest.missing {
 				return projectGuidanceError(&project.ManifestMissingError{Start: manifest.missingStart, Root: manifest.root}, manifest.selector)
 			}
@@ -854,7 +891,88 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 	}
 	defer client.Close()
 	client.SetEventOperation("restart", daemon.NewOperationID(), "cli")
-	if manifest.missing {
+
+	var plan orchestrate.RestartPlan
+	if bulk {
+		processes, listErr := client.List(ctx, daemon.ListRequest{Scope: selection.scope, Cwd: cwd})
+		if listErr != nil {
+			return listErr
+		}
+		active := make([]app.Process, 0, len(processes))
+		activeDeclared := make([]string, 0, len(processes))
+		for _, process := range processes {
+			if !app.IsActiveState(process.State) {
+				continue
+			}
+			active = append(active, process)
+			if _, ok := manifest.byName[process.Name]; ok {
+				activeDeclared = append(activeDeclared, process.Name)
+			}
+		}
+		if len(active) == 0 {
+			return renderNothingToRestart(writer, cmd.Bool("json"))
+		}
+		if len(activeDeclared) != 0 {
+			if err := prepareManifestEnvironments(&manifest, activeDeclared, os.Environ(), false); err != nil {
+				return err
+			}
+		}
+		if all {
+			names = make([]string, 0, len(active))
+			for _, process := range active {
+				names = append(names, process.Name)
+			}
+		} else {
+			names = make([]string, 0, len(activeDeclared))
+			for _, process := range active {
+				definition, ok := manifest.byName[process.Name]
+				if !ok {
+					continue
+				}
+				if len(orchestrate.DefinitionChangedFields(manifest.root, cliOrchestrateDefinition(definition), cliOrchestrateProcess(process))) != 0 {
+					names = append(names, process.Name)
+					continue
+				}
+				current, getErr := client.Get(ctx, daemon.GetRequest{
+					Name:           process.Name,
+					Scope:          selection.scope,
+					Cwd:            cwd,
+					EnvFingerprint: manifestEnvFingerprint(manifest, process.Name),
+				})
+				if getErr != nil {
+					if isNotFound(getErr) {
+						continue
+					}
+					return getErr
+				}
+				if !app.IsActiveState(current.State) {
+					continue
+				}
+				if current.EnvironmentChanged || len(orchestrate.DefinitionChangedFields(manifest.root, cliOrchestrateDefinition(definition), cliOrchestrateProcess(current))) != 0 {
+					names = append(names, process.Name)
+				}
+			}
+		}
+		if len(names) == 0 {
+			return renderNothingToRestart(writer, cmd.Bool("json"))
+		}
+		sharedDefinitions := make([]orchestrate.Definition, 0, len(manifest.defs))
+		for _, definition := range manifest.defs {
+			sharedDefinitions = append(sharedDefinitions, cliOrchestrateDefinition(definition))
+		}
+		plan = orchestrate.OrderRestartTargets(sharedDefinitions, names)
+		if cmd.Bool("no-wait") && plan.HasInternalAfter {
+			return newCLIUsageError(fmt.Errorf("hum restart --no-wait is not allowed when selected targets in %s declare after dependencies", manifestDisplayName(manifest)))
+		}
+		names = plan.Order
+		for _, name := range names {
+			if definition, ok := manifest.byName[name]; ok {
+				if err := validateTTYRequest(definition.TTY); err != nil {
+					return fmt.Errorf("process %q: %w", name, err)
+				}
+			}
+		}
+	} else if manifest.missing {
 		for _, name := range names {
 			retained, retainedErr := client.Get(ctx, daemon.GetRequest{Name: name, Scope: selection.scope, Cwd: cwd})
 			if retainedErr != nil || len(retained.Argv) == 0 {
@@ -863,8 +981,13 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 		}
 	}
 
+	failedTargets := make(map[string]bool)
 	results := make([]restartOutputResult, 0, len(names))
 	for _, name := range names {
+		if bulk && hasFailedPrerequisite(plan.Prerequisites[name], failedTargets) {
+			failedTargets[name] = true
+			continue
+		}
 		request := daemon.RestartRequest{Name: name, Scope: selection.scope, Cwd: cwd}
 		definition, manifestLaunch := manifest.byName[name]
 		if !manifestLaunch {
@@ -971,6 +1094,9 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 			result = restartOutputFromManifest(waited, process, restartFailureMessage(waited.Outcome, process))
 		}
 		results = append(results, result)
+		if result.Outcome == "exited_before_ready" || result.Outcome == "timed_out" || result.Outcome == "error" {
+			failedTargets[name] = true
+		}
 		if cmd.Bool("json") {
 			if encodeErr := encodeJSON(writer, result); encodeErr != nil {
 				return encodeErr
