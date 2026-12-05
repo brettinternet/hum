@@ -131,6 +131,14 @@ type Readiness struct {
 	Diagnostic string
 }
 
+// ReadinessProbe is the result of one on-demand network readiness probe
+// performed during named status inspection.
+type ReadinessProbe struct {
+	OK         bool
+	Diagnostic string
+	CheckedAt  time.Time
+}
+
 const (
 	ReadinessStarting          = "starting"
 	ReadinessReady             = "ready"
@@ -400,6 +408,26 @@ func (r *record) executableReadinessLocked() *Readiness {
 		result = r.execTracker.snapshot()
 	}
 	return &Readiness{Method: r.readyConfig.Method, Target: r.readyConfig.Target, Argv: append([]string(nil), r.readyConfig.Argv...), Interval: r.readyConfig.Interval, State: result.state(), Time: result.at, Diagnostic: result.diagnostic}
+}
+
+func (s *Supervisor) probeNetworkReadinessOnce(ctx context.Context, method, target string) *ReadinessProbe {
+	diagnostic, err := runNetworkReadinessProbe(ctx, method, target, s.maxLineBytes)
+	checkedAt := s.now().UTC()
+	if err == nil {
+		return &ReadinessProbe{OK: true, CheckedAt: checkedAt}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		diagnostic = ctxErr.Error()
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		diagnostic = context.DeadlineExceeded.Error()
+	} else if diagnostic == "" {
+		diagnostic = err.Error()
+	}
+	return &ReadinessProbe{
+		OK:         false,
+		Diagnostic: capProbeDiagnostic(diagnostic, s.maxLineBytes),
+		CheckedAt:  checkedAt,
+	}
 }
 
 func runNetworkReadinessProbe(parent context.Context, method, target string, maxBytes int) (string, error) {

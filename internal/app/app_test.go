@@ -5539,3 +5539,352 @@ func TestStartInvalidTTYSizeLeavesNoDormantRecord(t *testing.T) {
 		t.Fatalf("List after failed Start(empty argv[0]) = %#v, want empty", items)
 	}
 }
+
+func TestNamedStatusReadinessProbe(t *testing.T) {
+	t.Run("http failing probe preserves ready state and reports body excerpt", func(t *testing.T) {
+		var statusCode atomic.Int32
+		statusCode.Store(http.StatusOK)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			code := int(statusCode.Load())
+			w.WriteHeader(code)
+			if code != http.StatusOK {
+				_, _ = w.Write([]byte("PendingMigrationError\n  run mix ecto.migrate"))
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		root := makeProject(t, false)
+		child := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: os.Getpid(), done: make(chan struct{})},
+			inspect: func(context.Context) process.PortsResult {
+				return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+			},
+		}
+		fixedNow := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+		s := testSupervisor(t, Options{
+			StartProcess: func(process.Spec) (Child, error) { return child, nil },
+			Now:          func() time.Time { return fixedNow },
+		})
+
+		if _, err := s.Start(StartRequest{
+			Name: "api", Source: "manifest", Root: root, Cwd: root, Argv: []string{"api"},
+			Ready: &ReadinessConfig{Method: "http", Target: server.URL, Interval: 10 * time.Millisecond, Timeout: 2 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.WaitUntil(2*time.Second, func() bool {
+			got, err := s.GetScoped(ScopeProject, root, "api")
+			return err == nil && got.Readiness != nil && got.Readiness.State == ReadinessReady
+		}) {
+			t.Fatal("timed out waiting for http readiness")
+		}
+
+		before, err := s.GetScoped(ScopeProject, root, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if before.Probe != nil {
+			t.Fatalf("ordinary GetScoped returned probe: %+v", before.Probe)
+		}
+
+		// Passing probe reports ok: true with empty diagnostic.
+		okSnap, err := s.GetPortsScoped(context.Background(), ScopeProject, root, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if okSnap.Probe == nil || !okSnap.Probe.OK || okSnap.Probe.Diagnostic != "" || !okSnap.Probe.CheckedAt.Equal(fixedNow) {
+			t.Fatalf("passing http probe = %+v, want ok=true diagnostic=\"\" checked_at=%v", okSnap.Probe, fixedNow)
+		}
+
+		// Target starts returning 500: named status reports stored readiness ready + failing probe.
+		statusCode.Store(http.StatusInternalServerError)
+		failSnap, err := s.GetPortsScoped(context.Background(), ScopeProject, root, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failSnap.Readiness == nil || failSnap.Readiness.State != ReadinessReady {
+			t.Fatalf("stored readiness = %+v, want ready", failSnap.Readiness)
+		}
+		if failSnap.Probe == nil || failSnap.Probe.OK || !strings.HasPrefix(failSnap.Probe.Diagnostic, "status 500: PendingMigrationError run mix ecto.migrate") || !failSnap.Probe.CheckedAt.Equal(fixedNow) {
+			t.Fatalf("failing http probe = %+v, want ok=false diagnostic prefix 'status 500: PendingMigrationError run mix ecto.migrate'", failSnap.Probe)
+		}
+
+		// Stored readiness state is unchanged after failing probe.
+		after, err := s.GetScoped(ScopeProject, root, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before.Readiness, after.Readiness) {
+			t.Fatalf("stored readiness mutated:\nbefore: %+v\nafter:  %+v", before.Readiness, after.Readiness)
+		}
+	})
+
+	t.Run("tcp passing probe reports ok true with empty diagnostic", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.Close()
+			}
+		}()
+
+		root := makeProject(t, false)
+		child := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: os.Getpid(), done: make(chan struct{})},
+			inspect: func(context.Context) process.PortsResult {
+				return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+			},
+		}
+		s := testSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) { return child, nil }})
+		if _, err := s.Start(StartRequest{
+			Name: "db", Source: "manifest", Root: root, Cwd: root, Argv: []string{"db"},
+			Ready: &ReadinessConfig{Method: "tcp", Target: listener.Addr().String(), Interval: 10 * time.Millisecond, Timeout: 2 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.WaitUntil(2*time.Second, func() bool {
+			got, err := s.GetScoped(ScopeProject, root, "db")
+			return err == nil && got.Readiness != nil && got.Readiness.State == ReadinessReady
+		}) {
+			t.Fatal("timed out waiting for tcp readiness")
+		}
+
+		got, err := s.GetPortsScoped(context.Background(), ScopeProject, root, "db")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Probe == nil || !got.Probe.OK || got.Probe.Diagnostic != "" || got.Probe.CheckedAt.IsZero() {
+			t.Fatalf("passing tcp probe = %+v, want ok=true diagnostic=\"\" non-zero checked_at", got.Probe)
+		}
+	})
+
+	t.Run("probe runs concurrently with port inspection and handles shared deadline expiry", func(t *testing.T) {
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var probeCount atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if probeCount.Add(1) == 1 {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			select {
+			case <-probeEntered:
+			default:
+				close(probeEntered)
+			}
+			select {
+			case <-releaseProbe:
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			close(releaseProbe)
+			server.Close()
+		})
+
+		portEntered := make(chan struct{})
+		var observedDeadline time.Time
+		child := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: os.Getpid(), done: make(chan struct{})},
+			inspect: func(ctx context.Context) process.PortsResult {
+				observedDeadline, _ = ctx.Deadline()
+				close(portEntered)
+				// Wait for the probe to enter concurrently; if sequential, this would deadlock until deadline.
+				select {
+				case <-probeEntered:
+				case <-ctx.Done():
+					return process.PortsResult{State: process.PortsUnavailable, Listeners: []process.Port{}, Diagnostic: ctx.Err().Error()}
+				}
+				return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+			},
+		}
+
+		root := makeProject(t, false)
+		s := testSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) { return child, nil }})
+		if _, err := s.Start(StartRequest{
+			Name: "api", Source: "manifest", Root: root, Cwd: root, Argv: []string{"api"},
+			Ready: &ReadinessConfig{Method: "http", Target: server.URL, Interval: 10 * time.Millisecond, Timeout: 2 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.WaitUntil(2*time.Second, func() bool {
+			got, err := s.GetScoped(ScopeProject, root, "api")
+			return err == nil && got.Readiness != nil && got.Readiness.State == ReadinessReady
+		}) {
+			t.Fatal("timed out waiting for initial http readiness")
+		}
+
+		// Use a short caller deadline so both probe and port inspection share it and the probe expires cleanly.
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		got, err := s.GetPortsScoped(ctx, ScopeProject, root, "api")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("GetPortsScoped failed on deadline expiry: %v", err)
+		}
+		if observedDeadline.IsZero() {
+			t.Fatal("port inspector did not observe shared deadline")
+		}
+		if got.Ports == nil || got.Ports.State != process.PortsAvailable {
+			t.Fatalf("port inspector did not observe concurrent probe before deadline: ports=%+v", got.Ports)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("probe did not honor shared 150ms deadline: elapsed=%v", elapsed)
+		}
+		if got.Probe == nil || got.Probe.OK || got.Probe.Diagnostic != context.DeadlineExceeded.Error() {
+			t.Fatalf("expired probe = %+v, want ok=false diagnostic=%q", got.Probe, context.DeadlineExceeded.Error())
+		}
+	})
+
+	t.Run("launch change race omits probe", func(t *testing.T) {
+		var requestCount atomic.Int32
+		probeEntered := make(chan struct{})
+		allowProbeFinish := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if requestCount.Add(1) == 1 {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			close(probeEntered)
+			<-allowProbeFinish
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+
+		root := makeProject(t, false)
+		var launches atomic.Int32
+		s := testSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) {
+			id := int(launches.Add(1))
+			return &portsTestChild{
+				portsTimedChild: &portsTimedChild{pid: os.Getpid() + id, done: make(chan struct{})},
+				inspect: func(context.Context) process.PortsResult {
+					return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+				},
+			}, nil
+		}})
+		if _, err := s.Start(StartRequest{
+			Name: "api", Source: "manifest", Root: root, Cwd: root, Argv: []string{"api"},
+			Ready: &ReadinessConfig{Method: "http", Target: server.URL, Interval: 10 * time.Millisecond, Timeout: 2 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.WaitUntil(2*time.Second, func() bool {
+			got, err := s.GetScoped(ScopeProject, root, "api")
+			return err == nil && got.Readiness != nil && got.Readiness.State == ReadinessReady
+		}) {
+			t.Fatal("timed out waiting for initial http readiness")
+		}
+
+		type result struct {
+			proc Process
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			p, err := s.GetPortsScoped(context.Background(), ScopeProject, root, "api")
+			done <- result{proc: p, err: err}
+		}()
+
+		<-probeEntered
+		if err := s.StopScoped(context.Background(), ScopeProject, root, "api"); err != nil {
+			t.Fatal(err)
+		}
+		close(allowProbeFinish)
+
+		res := <-done
+		if res.err != nil {
+			t.Fatalf("GetPortsScoped during launch change: %v", res.err)
+		}
+		if res.proc.Probe != nil {
+			t.Fatalf("launch-change race reported probe %+v, want nil", res.proc.Probe)
+		}
+	})
+
+	t.Run("aggregate list non-running and non-network readiness report no probe", func(t *testing.T) {
+		var httpHits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(server.Close)
+
+		root := makeProject(t, false)
+		s := testSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) {
+			return &portsTestChild{
+				portsTimedChild: &portsTimedChild{pid: os.Getpid(), done: make(chan struct{})},
+				inspect: func(context.Context) process.PortsResult {
+					return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+				},
+			}, nil
+		}})
+
+		if _, err := s.Start(StartRequest{
+			Name: "http-svc", Source: "manifest", Root: root, Cwd: root, Argv: []string{"http-svc"},
+			Ready: &ReadinessConfig{Method: "http", Target: server.URL, Interval: 10 * time.Millisecond, Timeout: 2 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !testutil.WaitUntil(2*time.Second, func() bool {
+			got, err := s.GetScoped(ScopeProject, root, "http-svc")
+			return err == nil && got.Readiness != nil && got.Readiness.State == ReadinessReady
+		}) {
+			t.Fatal("timed out waiting for http-svc readiness")
+		}
+
+		hitsBefore := httpHits.Load()
+		listed, err := s.ListScoped(ScopeProject, root, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range listed {
+			if item.Probe != nil {
+				t.Fatalf("ListScoped returned probe for %s: %+v", item.Name, item.Probe)
+			}
+		}
+		if httpHits.Load() != hitsBefore {
+			t.Fatalf("ListScoped triggered %d extra HTTP probes, want 0", httpHits.Load()-hitsBefore)
+		}
+
+		// Non-running process omits probe and does not hit target.
+		if err := s.StopScoped(context.Background(), ScopeProject, root, "http-svc"); err != nil {
+			t.Fatal(err)
+		}
+		stopped, err := s.GetPortsScoped(context.Background(), ScopeProject, root, "http-svc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stopped.Probe != nil || httpHits.Load() != hitsBefore {
+			t.Fatalf("stopped GetPortsScoped probed: probe=%+v extra_hits=%d", stopped.Probe, httpHits.Load()-hitsBefore)
+		}
+
+		// exec, match, and exit processes report no probe.
+		for _, tc := range []struct {
+			name  string
+			ready *ReadinessConfig
+		}{
+			{name: "exec-svc", ready: &ReadinessConfig{Method: "exec", Argv: []string{"/usr/bin/true"}, Interval: time.Second, Timeout: 2 * time.Second}},
+			{name: "match-svc", ready: &ReadinessConfig{Method: "match", Match: "ready", Timeout: 2 * time.Second}},
+			{name: "exit-svc", ready: &ReadinessConfig{Method: "exit", Timeout: 2 * time.Second}},
+		} {
+			if _, err := s.Start(StartRequest{Name: tc.name, Source: "manifest", Root: root, Cwd: root, Argv: []string{tc.name}, Ready: tc.ready}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.GetPortsScoped(context.Background(), ScopeProject, root, tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Probe != nil {
+				t.Fatalf("%s reported probe %+v, want nil", tc.name, got.Probe)
+			}
+		}
+	})
+}

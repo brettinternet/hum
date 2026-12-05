@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"sort"
+	"sync"
 	"time"
 
 	"hum/internal/process"
@@ -32,8 +33,9 @@ type PortLookupResult struct {
 }
 
 // GetPortsScoped returns a normal status snapshot with a bounded listener
-// observation for its current active launch. Native inspection runs outside
-// Supervisor.mu so it cannot delay lifecycle work.
+// observation and, for http/tcp readiness, one on-demand readiness probe for
+// its current active launch. Both run concurrently outside Supervisor.mu under
+// the shared inspection deadline so they cannot delay lifecycle work.
 func (s *Supervisor) GetPortsScoped(ctx context.Context, scope, cwd, name string) (Process, error) {
 	rec, err := s.lookupScoped(scope, cwd, name, "")
 	if err != nil {
@@ -48,25 +50,56 @@ func (s *Supervisor) GetPortsScoped(ctx context.Context, scope, cwd, name string
 	child := rec.child
 	incarnation := rec.incarnation
 	launchIdentity := rec.startIdentity
+	var probeMethod, probeTarget string
+	if rec.readyConfig != nil && (rec.readyConfig.Method == "http" || rec.readyConfig.Method == "tcp") {
+		probeMethod = rec.readyConfig.Method
+		probeTarget = rec.readyConfig.Target
+	}
 	s.mu.RUnlock()
 	if !IsActiveState(snapshot.State) {
 		return snapshot, nil
 	}
-	inspector, ok := child.(process.PortInspector)
-	if !ok {
+	inspector, hasInspector := child.(process.PortInspector)
+	if !hasInspector && probeMethod == "" {
 		snapshot.Ports = &process.PortsResult{State: process.PortsUnavailable, Listeners: []process.Port{}, Diagnostic: "process group listener inspection is unavailable"}
 		return snapshot, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	inspectionCtx, cancel := context.WithTimeout(ctx, portsInspectionTimeout)
 	defer cancel()
-	ports := inspector.InspectPorts(inspectionCtx)
-	if err := inspectionCtx.Err(); err != nil {
-		ports.State = process.PortsUnavailable
-		if len(ports.Listeners) > 0 {
-			ports.State = process.PortsPartial
-		}
-		ports.Diagnostic = err.Error()
+
+	var (
+		ports process.PortsResult
+		probe *ReadinessProbe
+		wg    sync.WaitGroup
+	)
+	if !hasInspector {
+		ports = process.PortsResult{State: process.PortsUnavailable, Listeners: []process.Port{}, Diagnostic: "process group listener inspection is unavailable"}
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ports = inspector.InspectPorts(inspectionCtx)
+			if err := inspectionCtx.Err(); err != nil {
+				ports.State = process.PortsUnavailable
+				if len(ports.Listeners) > 0 {
+					ports.State = process.PortsPartial
+				}
+				ports.Diagnostic = err.Error()
+			}
+		}()
 	}
+	if probeMethod != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probe = s.probeNetworkReadinessOnce(inspectionCtx, probeMethod, probeTarget)
+		}()
+	}
+	wg.Wait()
+
 	s.mu.RLock()
 	stillCurrent := s.records[rec.key] == rec && rec.incarnation == incarnation && rec.startIdentity == launchIdentity && IsActiveState(rec.state)
 	if stillCurrent {
@@ -74,9 +107,13 @@ func (s *Supervisor) GetPortsScoped(ctx context.Context, scope, cwd, name string
 	}
 	s.mu.RUnlock()
 	if !stillCurrent {
-		ports = process.PortsResult{State: process.PortsUnavailable, Listeners: []process.Port{}, Diagnostic: "launch changed during listener inspection"}
+		if hasInspector {
+			ports = process.PortsResult{State: process.PortsUnavailable, Listeners: []process.Port{}, Diagnostic: "launch changed during listener inspection"}
+		}
+		probe = nil
 	}
 	snapshot.Ports = &ports
+	snapshot.Probe = probe
 	return snapshot, nil
 }
 

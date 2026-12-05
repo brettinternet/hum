@@ -294,6 +294,55 @@ func TestOutputSchemasAcceptStructuredContent(t *testing.T) {
 	checkToolResult(t, server, root, "events", nil)
 }
 
+func TestStatusOutputProbe(t *testing.T) {
+	checkedAt := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		probe *protocol.ReadinessProbe
+	}{
+		{name: "passing", probe: &protocol.ReadinessProbe{OK: true, CheckedAt: checkedAt}},
+		{name: "failing", probe: &protocol.ReadinessProbe{OK: false, Diagnostic: "status 503: PendingMigrationError", CheckedAt: checkedAt}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeClient{processes: map[string]protocol.Process{
+				"api": {
+					Name: "api", SessionID: "session", Source: "manifest", Scope: protocol.ScopeProject,
+					Cwd: ".", Argv: []string{"api"}, State: protocol.StateRunning,
+					Readiness: &protocol.Readiness{Method: "http", Target: "http://127.0.0.1:4000/health", State: protocol.ReadinessReady},
+					Probe:     tc.probe,
+				},
+			}}
+			server, root, _ := newTestServer(t, []Definition{{Name: "api", Source: "manifest", Cwd: ".", Argv: []string{"api"}, Ready: &protocol.ReadinessConfig{Method: "http", Target: "http://127.0.0.1:4000/health"}}}, client)
+			checkToolResult(t, server, root, "status", map[string]any{"name": "api"})
+
+			params := outputJSONValue(t, toolsCallParams(root, "status", map[string]any{"name": "api"}))
+			encoded, err := json.Marshal(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, rpcErr := server.handleRequest(context.Background(), rpcRequest{JSONRPC: "2.0", ID: json.RawMessage(`"probe"`), Method: "tools/call", Params: encoded})
+			if rpcErr != nil {
+				t.Fatalf("RPC: %#v", rpcErr)
+			}
+			content := outputJSONValue(t, value.(callToolResult).StructuredContent).(map[string]any)
+			probe, ok := content["probe"].(map[string]any)
+			if !ok {
+				t.Fatalf("MCP status structuredContent missing probe: %#v", content)
+			}
+			if probe["ok"] != tc.probe.OK || probe["checked_at"] != "2026-12-05T18:00:00Z" {
+				t.Fatalf("MCP status probe = %#v, want %+v", probe, tc.probe)
+			}
+			if tc.probe.OK {
+				if _, hasDiag := probe["diagnostic"]; hasDiag {
+					t.Fatalf("passing MCP probe must omit diagnostic: %#v", probe)
+				}
+			} else if probe["diagnostic"] != tc.probe.Diagnostic {
+				t.Fatalf("failing MCP probe diagnostic = %#v, want %q", probe["diagnostic"], tc.probe.Diagnostic)
+			}
+		})
+	}
+}
+
 func checkToolResult(t *testing.T, server *Server, root, name string, fields map[string]any) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {

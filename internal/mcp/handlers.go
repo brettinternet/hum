@@ -224,7 +224,10 @@ func (s *Server) status(ctx context.Context, resolution Resolution, name string)
 		return nil, mapError(err)
 	}
 	recordStartupWarnings(ctx, startupWarnings(client))
-	return normalizeProcess(process), nil
+	probe := process.Probe
+	normalized := normalizeProcess(process)
+	normalized.Probe = probe
+	return normalized, nil
 }
 
 func (s *Server) logs(ctx context.Context, resolution Resolution, input commonInput) (any, error) {

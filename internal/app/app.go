@@ -145,6 +145,7 @@ type Process struct {
 	NextLaunchAt       *time.Time
 	Readiness          *Readiness
 	Ports              *process.PortsResult
+	Probe              *ReadinessProbe
 	// EnvironmentChanged is set only by GetEnvironmentScoped.
 	EnvironmentChanged bool
 }

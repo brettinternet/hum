@@ -49,3 +49,9 @@ The group boundary, escaped-process and container exclusions, identity checks, s
 ## Revision 2026-10-16: explicit aggregate port-holder lookup
 
 `hum list --port PORT` and MCP `list` with `port` explicitly inspect every active supervised process group in every project and global scope, with bounded concurrency and an aggregate deadline. This is the only aggregate operation that inspects sockets; plain list, list --all, and aggregate status remain inspection-free. Results identify Hum-supervised holders only and list incomplete inspections separately. This does not add port allocation, conflict resolution, foreign-process identification, or changes to platform inspectors.
+
+## Revision 2026-12-05: on-demand named-status readiness re-probing
+
+Named `hum status NAME` and the MCP `status` tool may perform one bounded, caller-initiated HTTP or TCP readiness probe for a running process that declares `http` or `tcp` readiness. The probe runs concurrently with TCP listener observation under the same shared two-second deadline and reports an additive `probe` snapshot (`ok`, `checked_at`, and optional `diagnostic`) without mutating stored readiness state or emitting lifecycle events.
+
+Like port observation, this is on-demand observation only. Continuous or background liveness monitoring, liveness-driven restarts, health history, probing on aggregate `status` or `list` or non-running snapshots, and re-running `exec` readiness probes remain out of scope.
