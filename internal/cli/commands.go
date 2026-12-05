@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 
 	"hum/internal/app"
@@ -507,9 +508,14 @@ func listCommand(ctx context.Context, cmd *urfavecli.Command, version, buildTime
 	if cmd.IsSet("port") {
 		return listPortLookupCommand(ctx, cmd, version, buildTime, writer, errWriter)
 	}
-	processes, warnings, err := projectProcessList(ctx, cmd, version, buildTime, cmd.Bool("all"))
+	all := cmd.Bool("all")
+	processes, warnings, err := projectProcessList(ctx, cmd, version, buildTime, all)
 	if err != nil {
 		return err
+	}
+	var missingRoots []string
+	if all {
+		missingRoots = detectMissingRoots(processes)
 	}
 	if !cmd.Bool("json") {
 		if err := writeStartupWarnings(errWriter, warnings); err != nil {
@@ -517,7 +523,7 @@ func listCommand(ctx context.Context, cmd *urfavecli.Command, version, buildTime
 		}
 	}
 	if cmd.Bool("json") {
-		return encodeJSON(writer, processListJSON(processes, warnings))
+		return encodeJSON(writer, processListJSON(processes, warnings, missingRoots...))
 	}
 	root := ""
 	if len(processes) == 0 {
@@ -525,7 +531,7 @@ func listCommand(ctx context.Context, cmd *urfavecli.Command, version, buildTime
 			root = selection.root
 		}
 	}
-	return renderListHuman(writer, processes, cmd.Bool("all"), cmd.Bool("full"), root)
+	return renderListHumanWithMissingRoots(writer, processes, all, cmd.Bool("full"), missingRoots, root)
 }
 
 func listPortLookupCommand(ctx context.Context, cmd *urfavecli.Command, version, buildTime string, writer, errWriter io.Writer) error {
@@ -607,12 +613,34 @@ func projectProcessList(ctx context.Context, cmd *urfavecli.Command, version, bu
 	return mergeManifestProcesses(manifest, processes), client.StartupWarnings(), nil
 }
 
-func processListJSON(processes []app.Process, warnings []protocol.StartupWarning) listJSON {
+func detectMissingRoots(processes []app.Process) []string {
+	seen := make(map[string]struct{})
+	var missing []string
+	for _, process := range processes {
+		if process.Scope == app.ScopeGlobal || process.Root == "" {
+			continue
+		}
+		if _, ok := seen[process.Root]; ok {
+			continue
+		}
+		seen[process.Root] = struct{}{}
+		if _, err := os.Stat(process.Root); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, process.Root)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+func processListJSON(processes []app.Process, warnings []protocol.StartupWarning, missingRoots ...string) listJSON {
 	items := make([]listProcessJSON, 0, len(processes))
 	for _, process := range processes {
 		items = append(items, processJSON(process))
 	}
-	return listJSON{Processes: items, Warnings: warnings}
+	return listJSON{Processes: items, MissingRoots: missingRoots, Warnings: warnings}
 }
 
 func statusCommand(ctx context.Context, cmd *urfavecli.Command, version, buildTime string, writer io.Writer, errWriters ...io.Writer) error {

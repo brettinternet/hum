@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -120,8 +121,9 @@ func listProcessKey(process protocol.Process) string {
 }
 
 type portLookupResult struct {
-	Processes  []protocol.Process              `json:"processes"`
-	Incomplete []protocol.PortLookupIncomplete `json:"incomplete,omitempty"`
+	Processes    []protocol.Process              `json:"processes"`
+	Incomplete   []protocol.PortLookupIncomplete `json:"incomplete,omitempty"`
+	MissingRoots []string                        `json:"missing_roots,omitempty"`
 }
 
 func (s *Server) list(ctx context.Context, resolution Resolution, input commonInput) (any, error) {
@@ -162,7 +164,35 @@ func (s *Server) list(ctx context.Context, resolution Resolution, input commonIn
 		process = normalizeProcess(process)
 		byName[listProcessKey(process)] = process
 	}
-	return sortedProcesses(byName), nil
+	result := sortedProcesses(byName)
+	if input.All {
+		if missingRoots := detectMissingRoots(result); len(missingRoots) > 0 {
+			return portLookupResult{Processes: result, MissingRoots: missingRoots}, nil
+		}
+	}
+	return result, nil
+}
+
+func detectMissingRoots(processes []protocol.Process) []string {
+	seen := make(map[string]struct{})
+	var missing []string
+	for _, process := range processes {
+		if process.Scope == protocol.ScopeGlobal || process.Root == "" {
+			continue
+		}
+		if _, ok := seen[process.Root]; ok {
+			continue
+		}
+		seen[process.Root] = struct{}{}
+		if _, err := os.Stat(process.Root); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, process.Root)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	sort.Strings(missing)
+	return missing
 }
 
 func sortedProcesses(byName map[string]protocol.Process) []protocol.Process {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -276,6 +277,9 @@ func TestOutputSchemasAcceptStructuredContent(t *testing.T) {
 	process.Argv = nil
 	client.processes["api"] = process
 	checkToolResult(t, server, root, "list", nil)
+	client.processes["gone"] = protocol.Process{Name: "gone", Scope: protocol.ScopeProject, Root: filepath.Join(t.TempDir(), "deleted-root"), Source: "ad_hoc", State: protocol.StateRunning, LaunchCursor: 1, StopGraceInherited: true}
+	checkToolResult(t, server, root, "list", map[string]any{"all": true})
+	delete(client.processes, "gone")
 	checkToolResult(t, server, root, "status", map[string]any{"name": "api"})
 	// Per-process stop failures keep wire error details.
 	client.stopErr = map[string]error{"api": protocol.NewWireError(protocol.ErrorCodeNotFound, "process not found", map[string]any{"name": "api"})}

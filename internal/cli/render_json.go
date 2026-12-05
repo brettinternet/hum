@@ -15,9 +15,10 @@ import (
 )
 
 type listJSON struct {
-	Processes  []listProcessJSON               `json:"processes"`
-	Incomplete []protocol.PortLookupIncomplete `json:"incomplete,omitempty"`
-	Warnings   []protocol.StartupWarning       `json:"warnings,omitempty"`
+	Processes    []listProcessJSON               `json:"processes"`
+	Incomplete   []protocol.PortLookupIncomplete `json:"incomplete,omitempty"`
+	MissingRoots []string                        `json:"missing_roots,omitempty"`
+	Warnings     []protocol.StartupWarning       `json:"warnings,omitempty"`
 }
 
 type listProcessJSON struct {

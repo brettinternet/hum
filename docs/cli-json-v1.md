@@ -56,7 +56,7 @@ Command-specific meanings are in [design.md](design.md).
 | Capability discovery | `version` | `schema_version`, `version`, `build_time` |
 | Diagnostic preflight | `doctor` | `schema_version`, `ok`, `checks`, `summary` |
 | Manifest creation | `init` | `schema_version`, `path`, `outcome`, `next_command`, `candidates` |
-| Aggregate snapshot | `list`, aggregate `status` | `schema_version`, `processes`; `warnings` optional |
+| Aggregate snapshot | `list`, aggregate `status` | `schema_version`, `processes`; `missing_roots` (`list --all` only) and `warnings` optional |
 | Port lookup | `list --port PORT` | `schema_version`, `processes`; `incomplete` and `warnings` optional |
 | Single-process snapshot | named `status` | `schema_version`, `name`, `session_id`, `scope`, `tty`, `pid`, `pgid`, `cwd`, `argv`, `started_at`, `state`, `exit_status`, `restart_count`, `followers`, `restart`, `relaunches`, `stop_grace`, `stop_grace_inherited`, `next_cursor`; `ports` on running snapshots only |
 | Detached launch | detached `run` | `schema_version`, `name`, `session_id`, `pid`, `cursor`; launch metadata optional when unavailable |

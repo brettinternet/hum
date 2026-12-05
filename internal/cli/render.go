@@ -353,11 +353,15 @@ func appendReadinessDetailCells(row *listRow, process app.Process) {
 }
 
 func renderListHuman(w io.Writer, processes []app.Process, all, full bool, roots ...string) error {
-	return renderListHumanWithPolicyAt(w, processes, all, full, colorPolicyForWriter(w), time.Now(), roots...)
+	return renderListHumanWithMissingRoots(w, processes, all, full, nil, roots...)
 }
 
 func renderListHumanAt(w io.Writer, processes []app.Process, all, full bool, now time.Time, roots ...string) error {
 	return renderListHumanWithPolicyAt(w, processes, all, full, colorPolicyForWriter(w), now, roots...)
+}
+
+func renderListHumanWithMissingRoots(w io.Writer, processes []app.Process, all, full bool, missingRoots []string, roots ...string) error {
+	return renderListHumanWithOptions(w, processes, all, full, colorPolicyForWriter(w), time.Now(), missingRoots, roots...)
 }
 
 func renderListHumanWithPolicy(w io.Writer, processes []app.Process, all, full bool, policy colorPolicy, roots ...string) error {
@@ -365,6 +369,10 @@ func renderListHumanWithPolicy(w io.Writer, processes []app.Process, all, full b
 }
 
 func renderListHumanWithPolicyAt(w io.Writer, processes []app.Process, all, full bool, policy colorPolicy, now time.Time, roots ...string) error {
+	return renderListHumanWithOptions(w, processes, all, full, policy, now, nil, roots...)
+}
+
+func renderListHumanWithOptions(w io.Writer, processes []app.Process, all, full bool, policy colorPolicy, now time.Time, missingRoots []string, roots ...string) error {
 	if len(processes) == 0 {
 		message := stopUnavailableMessage
 		if len(roots) != 0 && roots[0] != "" {
@@ -374,6 +382,10 @@ func renderListHumanWithPolicyAt(w io.Writer, processes []app.Process, all, full
 		return err
 	}
 	if all {
+		missing := make(map[string]bool, len(missingRoots))
+		for _, root := range missingRoots {
+			missing[root] = true
+		}
 		groups := make(map[string][]app.Process)
 		for _, process := range processes {
 			groups[process.Root] = append(groups[process.Root], process)
@@ -391,6 +403,10 @@ func renderListHumanWithPolicyAt(w io.Writer, processes []app.Process, all, full
 			}
 			if root == "" {
 				if _, err := fmt.Fprintln(w, "Global: (hum --global)"); err != nil {
+					return err
+				}
+			} else if missing[root] {
+				if _, err := fmt.Fprintf(w, "Project: %s %s (hum --project %s)\n", root, policy.apply(ansiRed, "[missing]"), shellEscape(root)); err != nil {
 					return err
 				}
 			} else if _, err := fmt.Fprintf(w, "Project: %s (hum --project %s)\n", root, shellEscape(root)); err != nil {

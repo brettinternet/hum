@@ -446,7 +446,7 @@ followers.
 
 - `status` and `list` merge current declarations with runtime records. Without a daemon,
   declarations show as stopped.
-- `list --all` covers every scope and merges unlaunched declarations for the selected project.
+- `list --all` covers every scope and merges unlaunched declarations for the selected project. It checks each unique non-global `project_root` once via `os.Stat` and marks roots absent with `os.ErrNotExist` inline as `[missing]` in human output while preserving the `hum --project` selector, and emits sorted `missing_roots` (omitted when empty) in `list --all --json` and MCP `list` with `all: true`. Plain `list`, aggregate `status`, `list --port`, and `doctor` never stat roots.
 - `status`, `logs`, `wait`, `restart`, `stop`, and `remove` accept declared and ad-hoc names.
 - When the recorded leader has exited but its process group lives on, the state is `descendants`:
   PID is 0 and the PGID stays the lifecycle barrier. The snapshot turns terminal only when the
