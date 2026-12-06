@@ -1,16 +1,17 @@
 [tool_alias]
+backlog = "github:brettinternet/backlog"
 staticcheck = "go:honnef.co/go/tools/cmd/staticcheck"
 
 [tools]
 go = "1.27.4"
-git-cliff = "latest"
-betterleaks = "latest"
-lefthook = "2.2.2"
-task = "latest"
-worktrunk = "latest"
+git-cliff = "2.14.2"
+betterleaks = "1.10.1"
+lefthook = "2.3.1"
+task = "3.55.0"
+worktrunk = "0.82.0"
 staticcheck = "0.8.2"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.9.0"
-"github:brettinternet/backlog" = "latest"
+backlog = "0.17.0"
 
 "github:brettinternet/hum" = {
   version = "latest",

@@ -13,6 +13,7 @@ mise.*.local.toml
 CLAUDE.local.md
 GEMINI.local.md
 AGENTS.local.md
+!/.pi/mcp.json
 
 # Go outputs
 /bin/

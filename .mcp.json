@@ -1,16 +1,16 @@
 {
   "mcpServers": {
     "hum": {
-      "command": "hum",
-      "args": ["mcp"]
+      "command": "mise",
+      "args": ["exec", "--", "hum", "mcp"]
     },
     "worklease": {
-      "command": "worklease",
-      "args": ["mcp"]
+      "command": "mise",
+      "args": ["exec", "--", "worklease", "mcp"]
     },
     "bl": {
-      "command": "bl",
-      "args": ["mcp"]
+      "command": "mise",
+      "args": ["exec", "--", "bl", "mcp"]
     }
   }
 }
