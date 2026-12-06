@@ -6,12 +6,12 @@ staticcheck = "go:honnef.co/go/tools/cmd/staticcheck"
 go = "1.27.4"
 git-cliff = "2.14.2"
 betterleaks = "1.10.1"
-lefthook = "2.3.1"
+lefthook = "latest"
 task = "3.55.0"
-worktrunk = "0.82.0"
+worktrunk = "latest"
 staticcheck = "0.8.2"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.9.0"
-backlog = "0.17.0"
+backlog = { version = "latest", minimum_release_age = "0" }
 
 "github:brettinternet/hum" = {
   version = "latest",
