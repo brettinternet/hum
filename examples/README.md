@@ -20,7 +20,7 @@ and run `hum up` there; the nearest manifest is selected automatically.
 | [readiness](readiness/) | `match`, `http`, `tcp`, and `exec` ready checks |
 | [dependencies](dependencies/) | Start order with `after` and a setup step with `exit: 0` |
 | [restart](restart/) | Relaunch after a crash with `restart: on-failure` |
-| [worktrees](worktrees/) | A different port in each worktree, by hand or with Worktrunk |
+| [worktrees](worktrees/) | Isolated multi-service stack and per-worktree database, by hand or with Worktrunk |
 | [interactive](interactive/) | Type into a process with `tty: true` |
 
 [`hum.example.yaml`](../hum.example.yaml) lists every option.
