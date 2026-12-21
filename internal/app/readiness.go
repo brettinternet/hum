@@ -415,15 +415,22 @@ func runListenReadinessProbe(parent context.Context, inspector process.PortInspe
 		const message = "process group listener inspection is unavailable"
 		return capProbeDiagnostic(message, maxBytes), errors.New(message)
 	}
-	attempt := time.Second
-	if deadline, ok := parent.Deadline(); ok && time.Until(deadline) < attempt {
-		attempt = time.Until(deadline)
+	ctx := parent
+	var cancel context.CancelFunc
+	if deadline, ok := parent.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			<-parent.Done()
+			return "", parent.Err()
+		}
+		if remaining > time.Second {
+			ctx, cancel = context.WithTimeout(parent, time.Second)
+			defer cancel()
+		}
+	} else {
+		ctx, cancel = context.WithTimeout(parent, time.Second)
+		defer cancel()
 	}
-	if attempt <= 0 {
-		return "", context.DeadlineExceeded
-	}
-	ctx, cancel := context.WithTimeout(parent, attempt)
-	defer cancel()
 	ports := inspector.InspectPorts(ctx)
 	if err := parent.Err(); err != nil {
 		return "", err
