@@ -2,6 +2,22 @@
 
 Notable changes to hum are documented here. This file is generated from conventional commits by [git-cliff](https://git-cliff.org/).
 
+## [v0.22.0](https://github.com/brettinternet/hum/compare/v0.21.0...v0.22.0) - 2026-12-21
+
+### Added
+
+- **up:** Report foreign Hum holder on local readiness target ports
+- **readiness:** Add listen readiness probe for per-worktree manifests
+
+### Fixed
+
+- **readiness:** Preserve last listen diagnostic across deadline boundary
+- **security:** Upgrade Go to 1.27.5
+
+### Documentation
+
+- **examples:** Show multi-service stack and per-worktree data in worktrees example
+
 ## [v0.21.0](https://github.com/brettinternet/hum/compare/v0.20.1...v0.21.0) - 2026-12-05
 
 ### Added
