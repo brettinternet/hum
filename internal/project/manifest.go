@@ -58,6 +58,7 @@ var (
 		"http":     {},
 		"tcp":      {},
 		"exit":     {},
+		"listen":   {},
 		"interval": {},
 		"timeout":  {},
 	}
@@ -85,13 +86,15 @@ type Definition struct {
 }
 
 // ReadyDefinition describes the output expression, direct executable, native
-// network target, or successful process exit used to determine readiness.
+// network target, successful process exit, or TCP listener observation used to
+// determine readiness.
 type ReadyDefinition struct {
 	Match    string
 	Exec     []string
 	HTTP     string
 	TCP      string
 	Exit     *int
+	Listen   bool
 	Interval time.Duration
 	Timeout  time.Duration
 }
@@ -577,6 +580,7 @@ func parseReady(filename, context string, node *yaml.Node) (*ReadyDefinition, er
 	httpNode, hasHTTP := fields["http"]
 	tcpNode, hasTCP := fields["tcp"]
 	exitNode, hasExit := fields["exit"]
+	listenNode, hasListen := fields["listen"]
 	readyNodeError := func(node *yaml.Node, context, format string, args ...any) error {
 		line := 0
 		if node != nil {
@@ -588,13 +592,13 @@ func parseReady(filename, context string, node *yaml.Node) (*ReadyDefinition, er
 		return manifestError(filename, context, format, args...)
 	}
 	methods := 0
-	for _, present := range []bool{hasMatch, hasExec, hasHTTP, hasTCP, hasExit} {
+	for _, present := range []bool{hasMatch, hasExec, hasHTTP, hasTCP, hasExit, hasListen} {
 		if present {
 			methods++
 		}
 	}
 	if methods != 1 {
-		return nil, readyNodeError(node, readyContext, "requires exactly one of match, exec, http, tcp, or exit")
+		return nil, readyNodeError(node, readyContext, "requires exactly one of match, exec, http, tcp, exit, or listen")
 	}
 	definition := &ReadyDefinition{Timeout: defaultReadyTimeout}
 	switch {
@@ -636,10 +640,19 @@ func parseReady(filename, context string, node *yaml.Node) (*ReadyDefinition, er
 			return nil, readyNodeError(exitNode, readyContext+".exit", "must be integer 0")
 		}
 		definition.Exit = &exitCode
+	case hasListen:
+		if listenNode == nil || listenNode.Kind != yaml.ScalarNode || listenNode.ShortTag() != "!!bool" {
+			return nil, readyNodeError(listenNode, readyContext+".listen", "must be boolean true")
+		}
+		var listen bool
+		if err := listenNode.Decode(&listen); err != nil || !listen {
+			return nil, readyNodeError(listenNode, readyContext+".listen", "must be boolean true")
+		}
+		definition.Listen = true
 	}
 	if intervalNode, ok := fields["interval"]; ok {
 		if hasMatch || hasExit {
-			return nil, manifestError(filename, readyContext, "interval is only valid with exec, http, or tcp")
+			return nil, manifestError(filename, readyContext, "interval is only valid with exec, http, tcp, or listen")
 		}
 		if !isStringScalar(intervalNode) {
 			return nil, manifestError(filename, readyContext, "interval must be a duration string")

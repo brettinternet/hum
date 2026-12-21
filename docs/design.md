@@ -637,6 +637,7 @@ Readiness gates startup, `after`, and launch commands. It is not health monitori
 | `exec: [argv...]` | the command exits 0 | `interval`, `timeout` |
 | `http: URL` | GET returns 2xx | `interval`, `timeout` |
 | `tcp: HOST:PORT` | a connection is accepted | `interval`, `timeout` |
+| `listen: true` | the supervised process group holds a TCP listener | `interval`, `timeout` |
 | `exit: 0` | the process itself exits 0 | `timeout` only |
 
 - `timeout` defaults to 30s; `interval` defaults to 1s and must be positive.
@@ -649,6 +650,21 @@ Readiness gates startup, `after`, and launch commands. It is not health monitori
   status/dial diagnostic, and cancel on stop, restart, or shutdown.
 - `exit: 0` makes a setup step ready on success. `up` reports it as `completed`. A nonzero exit,
   signal, or stop before completion blocks dependents.
+- `listen: true` uses the same process-group TCP listener observation as named `status`. A launch
+  is ready when a snapshot (`available` or `partial`) reports at least one TCP listener on any
+  address and port. Each attempt is bounded to 1s and the remaining timeout; a `partial` snapshot
+  with zero listeners, `denied`, or `unavailable` retries and retains the last diagnostic. On
+  timeout with no prior inspection error, the diagnostic is
+  `no TCP listener held by the process within DURATION`. The observed address is not stored in
+  readiness and is never turned into a URL; named `status` already lists listeners. Use `listen`
+  for a single-listener process Hum supervises directly (for example across worktrees overriding
+  `PORT` in `.env.local`). Because any TCP listener in the process group satisfies it, debuggers
+  such as `node --inspect`, HMR, or admin/metrics sockets can report ready before the main port
+  binds. Keep literal `http`/`tcp` for addresses that are the same in every worktree, such as a
+  container port-forward, and use `ready.match` or `ready.exec` (which inherits the launch
+  environment) when a per-worktree port needs an HTTP 2xx, a specific port check, or a
+  tool-specific check. On Windows, listener observation sees only binding-owner PIDs inside the
+  launch's Job Object.
 - A launch records its readiness expression, launch cursor, and first matching cursor even when
   nobody is waiting. State moves from `starting` to `ready` and survives output eviction.
   A relaunch resets readiness at the new launch cursor, so old output never satisfies it.
@@ -672,7 +688,7 @@ A running, completed setup, or recovery-capable manifest record whose definition
 | Compared (drift) | Not compared (wait policy) |
 | --- | --- |
 | argv, canonical cwd, TTY, normalized `restart`, `stop_grace` | environment |
-| readiness method (`readiness_exec`, `readiness_http`, `readiness_tcp`, `readiness_exit`), match, exec argv, HTTP/TCP target | readiness `timeout`, exec `interval` |
+| readiness method (`readiness_exec`, `readiness_http`, `readiness_tcp`, `readiness_exit`, `readiness_listen`), match, exec argv, HTTP/TCP target | readiness `timeout`, probe `interval` |
 
 Environment changes never block or replace a record. When `start` or `up` keeps a record
 (`already_running`, `completed`, `recovery_pending`, `recovery_exhausted`, `definition_drift`) whose

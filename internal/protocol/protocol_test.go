@@ -131,6 +131,39 @@ func TestExitReadinessProtocolRoundTrip(t *testing.T) {
 	}
 }
 
+func TestListenReadinessProtocolRoundTrip(t *testing.T) {
+	request := StartRequest{
+		Op: OpStart, Name: "web", Argv: []string{"web"}, Cwd: "/project",
+		Ready: &ReadinessConfig{Method: "listen", Interval: 250 * time.Millisecond, Timeout: 5 * time.Second},
+	}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded StartRequest
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Ready == nil || decoded.Ready.Method != "listen" || decoded.Ready.Target != "" || decoded.Ready.Interval != 250*time.Millisecond || decoded.Ready.Timeout != 5*time.Second {
+		t.Fatalf("decoded listen readiness config = %#v", decoded.Ready)
+	}
+	running := Process{
+		Name: "web", State: StateRunning,
+		Readiness: &Readiness{Method: "listen", Interval: 250 * time.Millisecond, State: ReadinessReady},
+	}
+	encoded, err = json.Marshal(running)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var round Process
+	if err := json.Unmarshal(encoded, &round); err != nil {
+		t.Fatal(err)
+	}
+	if round.Readiness == nil || round.Readiness.Method != "listen" || round.Readiness.Target != "" || round.Readiness.State != ReadinessReady {
+		t.Fatalf("decoded listen process = %#v", round.Readiness)
+	}
+}
+
 func TestReadinessHTTPAndTCPTargetRoundTrip(t *testing.T) {
 	for _, method := range []string{"http", "tcp"} {
 		input := ReadinessConfig{Method: method, Target: "http://127.0.0.1:1"}

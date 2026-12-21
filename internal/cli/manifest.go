@@ -216,6 +216,9 @@ func readinessConfig(definition project.Definition) *protocol.ReadinessConfig {
 	if definition.Ready.Exit != nil {
 		method = "exit"
 	}
+	if definition.Ready.Listen {
+		method = "listen"
+	}
 	target := definition.Ready.HTTP
 	if method == "tcp" {
 		target = definition.Ready.TCP
@@ -280,6 +283,9 @@ func manifestProcess(definition project.Definition, root string) app.Process {
 		}
 		if definition.Ready.Exit != nil {
 			method, target = "exit", ""
+		}
+		if definition.Ready.Listen {
+			method, target = "listen", ""
 		}
 		process.Readiness = &app.Readiness{Method: method, Target: target, Argv: append([]string(nil), readyArgv...), Interval: definition.Ready.Interval, Match: definition.Ready.Match}
 	}

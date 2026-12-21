@@ -8,7 +8,7 @@ hum -F examples/worktrees/hum.yaml up --detach
 curl -I http://127.0.0.1:8811/
 ```
 
-If `.env.local` is missing, `hum up` falls back to the committed `.env` value. A port collision fails loudly when the server binds; use `hum status web` to inspect the listener if the app silently falls back to another port. Be aware that a default service URL can still connect one worktree to another worktree's service. To fail launch preflight whenever the local override is missing, list `.env.local` as a plain string instead of `{path: .env.local, required: false}`.
+If `.env.local` is missing, `hum up` falls back to the committed `.env` value. `web` declares `ready: {listen: true}` so `hum up` and `after` wait for this worktree's own process group to hold a TCP listener on whatever port it bound. A literal `http` or `tcp` target (such as `127.0.0.1:8810`) does not expand `$PORT`, so another worktree listening on the default port would satisfy the probe — or the probe would time out once that default port is unused. A port collision fails loudly when the server binds; use `hum status web` to inspect the listener if the app silently falls back to another port. Be aware that a default service URL can still connect one worktree to another worktree's service. To fail launch preflight whenever the local override is missing, list `.env.local` as a plain string instead of `{path: .env.local, required: false}`.
 
 ## With Git
 

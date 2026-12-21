@@ -29,7 +29,7 @@ processes:
       # HTTP(S) URL on a literal IP or localhost; any 2xx is ready.
       http: http://127.0.0.1:3000/readyz
       # First attempt is immediate; retries are serial after failure.
-      interval: 1s # Retry delay for exec, http, and tcp. Defaults to 1s.
+      interval: 1s # Retry delay for exec, http, tcp, and listen. Defaults to 1s.
       timeout: 30s # Defaults to 30s.
     restart: on-failure # Defaults to never.
     stop_grace: 2s # Omit to inherit the daemon default; 0s sends SIGKILL immediately after the TERM check.
@@ -48,5 +48,6 @@ processes:
     after: [api]
     ready:
       # Go regular expression matched against process output.
+      # For a single-listener server whose port varies per worktree, use listen: true.
       match: "Local:"
     tty: true # Defaults to false.

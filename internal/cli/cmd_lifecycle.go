@@ -1048,6 +1048,9 @@ func restartCommand(ctx context.Context, cmd *urfavecli.Command, version, buildT
 			if definition.Ready.Exit != nil {
 				method, target = "exit", ""
 			}
+			if definition.Ready.Listen {
+				method, target = "listen", ""
+			}
 			process.Readiness = &app.Readiness{Method: method, Target: target, Argv: readyArgv, Interval: definition.Ready.Interval, Match: definition.Ready.Match, State: app.ReadinessStarting}
 		}
 

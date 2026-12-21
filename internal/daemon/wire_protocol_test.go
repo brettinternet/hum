@@ -97,6 +97,24 @@ func TestReadinessTCPTargetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestReadinessListenRoundTrip(t *testing.T) {
+	t.Parallel()
+	config := &protocol.ReadinessConfig{Method: "listen", Interval: 250 * time.Millisecond, Timeout: 5 * time.Second}
+	appConfig := appReadinessConfigFromProtocol(config)
+	if appConfig == nil || appConfig.Method != "listen" || appConfig.Target != "" || appConfig.Interval != config.Interval || appConfig.Timeout != config.Timeout {
+		t.Fatalf("listen protocol to app readiness = %#v", appConfig)
+	}
+	item := app.Process{Name: "web", Readiness: &app.Readiness{Method: "listen", Interval: config.Interval, State: app.ReadinessReady}}
+	wire := protocolProcessFromApp(item)
+	if wire.Readiness == nil || wire.Readiness.Method != "listen" || wire.Readiness.Target != "" || wire.Readiness.Interval != config.Interval {
+		t.Fatalf("app to protocol listen readiness = %#v", wire.Readiness)
+	}
+	back := appProcessFromProtocol(wire)
+	if back.Readiness == nil || back.Readiness.Method != "listen" || back.Readiness.Target != "" || back.Readiness.Interval != config.Interval {
+		t.Fatalf("protocol to app listen readiness = %#v", back.Readiness)
+	}
+}
+
 func TestExecutableReadiness(t *testing.T) {
 	t.Parallel()
 	if protocol.Version != 22 {

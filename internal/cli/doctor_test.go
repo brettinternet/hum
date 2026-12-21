@@ -32,6 +32,8 @@ func TestDoctorReadinessSyntax(t *testing.T) {
 		{"http-localhost", "http: https://localhost:0/", false},
 		{"tcp-ipv4", "tcp: \"127.0.0.1:0\"", false},
 		{"tcp-ipv6", "tcp: \"[::1]:0\"", false},
+		{"listen-true", "listen: true", false},
+		{"listen-false", "listen: false", true},
 		{"http-hostname", "http: http://example.invalid/", true},
 		{"tcp-missing-port", "tcp: \"127.0.0.1\"", true},
 	} {

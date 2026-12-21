@@ -698,6 +698,199 @@ func TestReadinessTCP(t *testing.T) {
 	}
 }
 
+func TestReadinessListen(t *testing.T) {
+	fixture := testutil.BuildFixture(t)
+
+	t.Run("ephemeral port becomes ready", func(t *testing.T) {
+		root := makeProject(t, false)
+		marker := filepath.Join(t.TempDir(), "listen.marker")
+		s := testSupervisor(t, Options{})
+		if _, err := s.Start(StartRequest{
+			Name: "web", Source: "manifest", Root: root, Cwd: root,
+			Argv:  []string{fixture, "listen-child", marker},
+			Ready: &ReadinessConfig{Method: "listen", Interval: 25 * time.Millisecond, Timeout: 5 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := waitForReadinessState(t, s, root, "web", ReadinessReady)
+		if got.Readiness == nil || got.Readiness.Method != "listen" || got.Readiness.Target != "" || got.Readiness.Diagnostic != "" {
+			t.Fatalf("listen readiness = %#v, want ready listen without target or diagnostic", got.Readiness)
+		}
+	})
+
+	t.Run("never listens times out despite foreign listener", func(t *testing.T) {
+		foreign, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer foreign.Close()
+
+		root := makeProject(t, false)
+		gate := filepath.Join(t.TempDir(), "gate")
+		timeout := 180 * time.Millisecond
+		s := testSupervisor(t, Options{})
+		if _, err := s.Start(StartRequest{
+			Name: "quiet", Source: "manifest", Root: root, Cwd: root,
+			Argv:  []string{fixture, "echo-wait", gate, "up", ""},
+			Ready: &ReadinessConfig{Method: "listen", Interval: 30 * time.Millisecond, Timeout: timeout},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := waitForReadinessState(t, s, root, "quiet", ReadinessTimedOut)
+		wantDiag := fmt.Sprintf("no TCP listener held by the process within %s", timeout)
+		if got.Readiness == nil || got.Readiness.Method != "listen" || got.Readiness.Diagnostic != wantDiag {
+			t.Fatalf("listen timeout readiness = %#v, want diagnostic %q", got.Readiness, wantDiag)
+		}
+	})
+
+	t.Run("partial with listener succeeds", func(t *testing.T) {
+		root := portsMakeProject(t)
+		var calls atomic.Int32
+		child := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: os.Getpid(), done: make(chan struct{})},
+			inspect: func(context.Context) process.PortsResult {
+				if calls.Add(1) == 1 {
+					return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+				}
+				return process.PortsResult{
+					State:      process.PortsPartial,
+					Diagnostic: "one member vanished",
+					Listeners:  []process.Port{{Transport: "tcp", Address: "127.0.0.1", Port: 41001, PIDs: []int{os.Getpid()}}},
+				}
+			},
+		}
+		s := portsNewSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) { return child, nil }})
+		if _, err := s.Start(StartRequest{
+			Name: "web", Source: "manifest", Root: root, Cwd: root, Argv: []string{"web"},
+			Ready: &ReadinessConfig{Method: "listen", Interval: 15 * time.Millisecond, Timeout: time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := waitForReadinessState(t, s, root, "web", ReadinessReady)
+		if got.Readiness == nil || got.Readiness.Method != "listen" || got.Readiness.Diagnostic != "" || calls.Load() < 2 {
+			t.Fatalf("partial-with-listener readiness = %#v calls=%d", got.Readiness, calls.Load())
+		}
+	})
+
+	t.Run("partial zero listeners denied and unavailable retry and retain diagnostic", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			result process.PortsResult
+		}{
+			{name: "partial-empty", result: process.PortsResult{State: process.PortsPartial, Diagnostic: "one member unreadable", Listeners: []process.Port{}}},
+			{name: "denied", result: process.PortsResult{State: process.PortsDenied, Diagnostic: "permission denied", Listeners: []process.Port{}}},
+			{name: "unavailable", result: process.PortsResult{State: process.PortsUnavailable, Diagnostic: "lsof unavailable", Listeners: []process.Port{}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := portsMakeProject(t)
+				var calls atomic.Int32
+				child := &portsTestChild{
+					portsTimedChild: &portsTimedChild{pid: os.Getpid(), done: make(chan struct{})},
+					inspect: func(context.Context) process.PortsResult {
+						calls.Add(1)
+						return tc.result
+					},
+				}
+				s := portsNewSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) { return child, nil }})
+				if _, err := s.Start(StartRequest{
+					Name: "web", Source: "manifest", Root: root, Cwd: root, Argv: []string{"web"},
+					Ready: &ReadinessConfig{Method: "listen", Interval: 20 * time.Millisecond, Timeout: 120 * time.Millisecond},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				got := waitForReadinessState(t, s, root, "web", ReadinessTimedOut)
+				if got.Readiness == nil || got.Readiness.Diagnostic != tc.result.Diagnostic || calls.Load() < 2 {
+					t.Fatalf("%s readiness = %#v calls=%d, want diagnostic %q and retries", tc.name, got.Readiness, calls.Load(), tc.result.Diagnostic)
+				}
+			})
+		}
+	})
+
+	t.Run("relaunch resets readiness", func(t *testing.T) {
+		root := portsMakeProject(t)
+		var allowSecond atomic.Bool
+		var launches atomic.Int32
+		first := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: 881, done: make(chan struct{})},
+			inspect: func(context.Context) process.PortsResult {
+				return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{{Transport: "tcp", Address: "127.0.0.1", Port: 41002, PIDs: []int{881}}}}
+			},
+		}
+		second := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: 882, done: make(chan struct{})},
+			inspect: func(context.Context) process.PortsResult {
+				if !allowSecond.Load() {
+					return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{}}
+				}
+				return process.PortsResult{State: process.PortsAvailable, Listeners: []process.Port{{Transport: "tcp", Address: "127.0.0.1", Port: 41003, PIDs: []int{882}}}}
+			},
+		}
+		s := portsNewSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) {
+			if launches.Add(1) == 1 {
+				return first, nil
+			}
+			return second, nil
+		}})
+		if _, err := s.Start(StartRequest{
+			Name: "web", Source: "manifest", Root: root, Cwd: root, Argv: []string{"web"},
+			Ready: &ReadinessConfig{Method: "listen", Interval: 15 * time.Millisecond, Timeout: time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitForReadinessState(t, s, root, "web", ReadinessReady)
+
+		restarted, err := s.Restart(context.Background(), root, "web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if restarted.Readiness == nil || restarted.Readiness.State != ReadinessStarting {
+			t.Fatalf("restarted readiness = %#v, want starting", restarted.Readiness)
+		}
+		time.Sleep(45 * time.Millisecond)
+		stillStarting, err := s.Get(root, "web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stillStarting.Readiness == nil || stillStarting.Readiness.State != ReadinessStarting {
+			t.Fatalf("second incarnation readiness = %#v, want starting before new listener binds", stillStarting.Readiness)
+		}
+		allowSecond.Store(true)
+		waitForReadinessState(t, s, root, "web", ReadinessReady)
+	})
+
+	t.Run("stop cancels probing", func(t *testing.T) {
+		root := portsMakeProject(t)
+		entered := make(chan struct{}, 2)
+		canceled := make(chan struct{}, 2)
+		child := &portsTestChild{
+			portsTimedChild: &portsTimedChild{pid: 883, done: make(chan struct{})},
+			inspect: func(ctx context.Context) process.PortsResult {
+				entered <- struct{}{}
+				<-ctx.Done()
+				canceled <- struct{}{}
+				return process.PortsResult{State: process.PortsUnavailable, Diagnostic: ctx.Err().Error(), Listeners: []process.Port{}}
+			},
+		}
+		s := portsNewSupervisor(t, Options{StartProcess: func(process.Spec) (Child, error) { return child, nil }})
+		if _, err := s.Start(StartRequest{
+			Name: "web", Source: "manifest", Root: root, Cwd: root, Argv: []string{"web"},
+			Ready: &ReadinessConfig{Method: "listen", Interval: 20 * time.Millisecond, Timeout: 5 * time.Second},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		if err := s.Stop(context.Background(), root, "web"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("stop did not cancel in-flight listen readiness inspection")
+		}
+	})
+}
+
 func TestReadinessHTTPLifecycleCancellationAndIncarnationIsolation(t *testing.T) {
 	for _, mode := range []string{"stop", "child-exit", "restart", "shutdown"} {
 		t.Run(mode, func(t *testing.T) {

@@ -55,3 +55,9 @@ The group boundary, escaped-process and container exclusions, identity checks, s
 Named `hum status NAME` and the MCP `status` tool may perform one bounded, caller-initiated HTTP or TCP readiness probe for a running process that declares `http` or `tcp` readiness. The probe runs concurrently with TCP listener observation under the same shared two-second deadline and reports an additive `probe` snapshot (`ok`, `checked_at`, and optional `diagnostic`) without mutating stored readiness state or emitting lifecycle events.
 
 Like port observation, this is on-demand observation only. Continuous or background liveness monitoring, liveness-driven restarts, health history, probing on aggregate `status` or `list` or non-running snapshots, and re-running `exec` readiness probes remain out of scope.
+
+## Revision 2026-12-21: listener readiness
+
+Manifests may declare `ready: {listen: true}` to use TCP listener observation of the supervised process group as a startup readiness probe. A launch becomes ready when the same process-group inspection used by named `status` reports at least one TCP listener (`available` or `partial` with at least one listener) on any address and port. This lets one shared `hum.yaml` gate `after` dependencies across parallel Git worktrees that override `PORT` in `.env.local` (or fall back to another port) without repeating literal ports or letting another project's server satisfy the probe.
+
+This remains observation only and a startup gate: port allocation, `$PORT` injection, proxying, URL inference, choosing among multiple listeners, UDP or Unix sockets, and liveness monitoring remain non-goals. The observed listener address is not stored in readiness state and is never turned into a URL. Windows keeps the documented Job Object boundary of port observation.

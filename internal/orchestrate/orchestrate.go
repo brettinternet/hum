@@ -509,13 +509,13 @@ func DefinitionChangedFields(root string, definition Definition, process Process
 			return !slices.Equal(definition.Ready.Argv, process.Readiness.Argv)
 		case "http", "tcp":
 			return definition.Ready.Target != process.Readiness.Target
-		case "exit":
+		case "exit", "listen":
 			return false
 		default:
 			return true
 		}
 	}
-	for _, method := range []string{"match", "exec", "http", "tcp", "exit"} {
+	for _, method := range []string{"match", "exec", "http", "tcp", "exit", "listen"} {
 		if readinessChanged(method) {
 			changed = append(changed, "readiness_"+method)
 		}
@@ -781,7 +781,7 @@ func waitForReadiness(ctx context.Context, root string, definition Definition, p
 	default:
 		return result, nil
 	}
-	if process.Readiness.Method == "exec" || process.Readiness.Method == "http" || process.Readiness.Method == "tcp" || readinessMethod(definition.Ready) == "exec" || readinessMethod(definition.Ready) == "http" || readinessMethod(definition.Ready) == "tcp" {
+	if process.Readiness.Method == "exec" || process.Readiness.Method == "http" || process.Readiness.Method == "tcp" || process.Readiness.Method == "listen" || readinessMethod(definition.Ready) == "exec" || readinessMethod(definition.Ready) == "http" || readinessMethod(definition.Ready) == "tcp" || readinessMethod(definition.Ready) == "listen" {
 		for {
 			current, err := getCurrent()
 			if err != nil {

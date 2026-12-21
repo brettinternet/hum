@@ -495,12 +495,12 @@ func TestExitReadinessDriftedCompletion(t *testing.T) {
 
 func TestExitReadinessDriftAllMethodPairs(t *testing.T) {
 	root := t.TempDir()
-	methods := []string{"", "match", "exec", "http", "tcp", "exit"}
+	methods := []string{"", "match", "exec", "http", "tcp", "exit", "listen"}
 	makeConfig := func(method string) *ReadinessConfig {
 		if method == "" {
 			return nil
 		}
-		if method == "exit" {
+		if method == "exit" || method == "listen" {
 			return &ReadinessConfig{Method: method}
 		}
 		config := &ReadinessConfig{Method: method, Match: "ready", Argv: []string{"probe"}, Target: "http://127.0.0.1:1/"}

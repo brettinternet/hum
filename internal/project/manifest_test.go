@@ -919,3 +919,58 @@ func TestTTYManifest(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestListenReadiness(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestManifest(t, root, "version: 1\nprocesses:\n  web:\n    argv: [web]\n    ready:\n      listen: true\n")
+		defs, err := LoadDefinitions(root)
+		if err != nil {
+			t.Fatalf("LoadDefinitions() error = %v", err)
+		}
+		if len(defs) != 1 || defs[0].Ready == nil || !defs[0].Ready.Listen {
+			t.Fatalf("definitions = %+v, want Listen=true", defs)
+		}
+		if defs[0].Ready.Interval != time.Second || defs[0].Ready.Timeout != 30*time.Second {
+			t.Fatalf("ready defaults = interval %s timeout %s, want 1s / 30s", defs[0].Ready.Interval, defs[0].Ready.Timeout)
+		}
+	})
+	t.Run("custom interval and timeout", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestManifest(t, root, "version: 1\nprocesses:\n  web:\n    argv: [web]\n    ready:\n      listen: true\n      interval: 250ms\n      timeout: 5s\n")
+		defs, err := LoadDefinitions(root)
+		if err != nil {
+			t.Fatalf("LoadDefinitions() error = %v", err)
+		}
+		if defs[0].Ready == nil || !defs[0].Ready.Listen || defs[0].Ready.Interval != 250*time.Millisecond || defs[0].Ready.Timeout != 5*time.Second {
+			t.Fatalf("ready = %+v, want Listen=true interval=250ms timeout=5s", defs[0].Ready)
+		}
+	})
+	t.Run("rejected values and combinations", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			ready string
+			want  string
+		}{
+			{name: "listen false", ready: "listen: false", want: "must be boolean true"},
+			{name: "listen string", ready: `listen: "true"`, want: "must be boolean true"},
+			{name: "listen integer", ready: "listen: 1", want: "must be boolean true"},
+			{name: "listen null", ready: "listen: null", want: "must be boolean true"},
+			{name: "listen with match", ready: "listen: true\n      match: ready", want: "exactly one"},
+			{name: "listen with exec", ready: "listen: true\n      exec: [probe]", want: "exactly one"},
+			{name: "listen with http", ready: "listen: true\n      http: http://127.0.0.1:8080/", want: "exactly one"},
+			{name: "listen with tcp", ready: "listen: true\n      tcp: 127.0.0.1:8080", want: "exactly one"},
+			{name: "listen with exit", ready: "listen: true\n      exit: 0", want: "exactly one"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := t.TempDir()
+				writeTestManifest(t, root, "version: 1\nprocesses:\n  web:\n    argv: [web]\n    ready:\n      "+tc.ready+"\n")
+				_, err := LoadDefinitions(root)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("LoadDefinitions(%s) error = %v, want %q", tc.name, err, tc.want)
+				}
+			})
+		}
+	})
+}
