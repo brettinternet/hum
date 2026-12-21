@@ -99,12 +99,12 @@ environment:
   files: [.env, {path: .env.local, required: false}]
 processes:
   web:
-    argv: [/bin/sh, -c, 'exec %s -m http.server "$PORT" --bind 127.0.0.1']
+    argv: [%s, -c, "import os,socket,time; s=socket.socket(); s.bind(('127.0.0.1',int(os.environ['PORT']))); s.listen(); time.sleep(30)"]
     ready:
       listen: true
-      interval: 25ms
+      interval: 50ms
       timeout: 10s
-`, python3)
+`, strconv.Quote(python3))
 	for _, root := range []string{rootA, rootB, rootC} {
 		if err := os.WriteFile(filepath.Join(root, "hum.yaml"), []byte(manifest), 0o600); err != nil {
 			t.Fatal(err)
