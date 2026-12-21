@@ -107,11 +107,11 @@
       }
     },
     "readiness": {
-      "description": "Startup readiness: exactly one output matcher, direct executable, HTTP URL, TCP host, or successful exit.",
+      "description": "Startup readiness: exactly one output matcher, direct executable, HTTP URL, TCP host, successful exit, or TCP listener observation.",
       "type": "object",
       "additionalProperties": false,
-      "oneOf": [{"required": ["match"]}, {"required": ["exec"]}, {"required": ["http"]}, {"required": ["tcp"]}, {"required": ["exit"]}],
-      "allOf": [{"if": {"required": ["interval"]}, "then": {"anyOf": [{"required": ["exec"]}, {"required": ["http"]}, {"required": ["tcp"]}]}}],
+      "oneOf": [{"required": ["match"]}, {"required": ["exec"]}, {"required": ["http"]}, {"required": ["tcp"]}, {"required": ["exit"]}, {"required": ["listen"]}],
+      "allOf": [{"if": {"required": ["interval"]}, "then": {"anyOf": [{"required": ["exec"]}, {"required": ["http"]}, {"required": ["tcp"]}, {"required": ["listen"]}]}}],
       "properties": {
         "match": {
           "description": "A Go regular expression matched against process output.",
@@ -137,8 +137,13 @@
           "type": "integer",
           "const": 0
         },
+        "listen": {
+          "description": "Ready when the supervised process group holds at least one TCP listener on any address and port.",
+          "type": "boolean",
+          "const": true
+        },
         "interval": {
-          "description": "Positive retry interval for exec, HTTP, or TCP readiness; defaults to 1s and is not supported by match or exit readiness.",
+          "description": "Positive retry interval for exec, HTTP, TCP, or listen readiness; defaults to 1s and is not supported by match or exit readiness.",
           "type": "string",
           "pattern": "^(?=.*[1-9])[+]?(?:[0-9]+(?:\\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))+$",
           "default": "1s"

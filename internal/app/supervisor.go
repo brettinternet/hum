@@ -355,7 +355,7 @@ func (s *Supervisor) Start(req StartRequest) (Process, error) {
 		eventCursor = &launchCursor
 	}
 	s.emitLifecycle(rec, "launch", "", startedAt, nil, eventCursor)
-	startReadyProbe := rec.readyConfig != nil && (rec.readyConfig.Method == "exec" || rec.readyConfig.Method == "http" || rec.readyConfig.Method == "tcp")
+	startReadyProbe := rec.readyConfig != nil && isProbeReadinessMethod(rec.readyConfig.Method)
 	s.mu.Unlock()
 	if startReadyProbe {
 		s.startExecutableReadiness(rec, incarnation)
@@ -665,7 +665,7 @@ func (s *Supervisor) RestartScoped(ctx context.Context, scope, cwd, name string,
 	restarted := rec.snapshotLocked()
 	incarnation := rec.incarnation
 	s.mu.Unlock()
-	if rec.readyConfig != nil && (rec.readyConfig.Method == "exec" || rec.readyConfig.Method == "http" || rec.readyConfig.Method == "tcp") {
+	if rec.readyConfig != nil && isProbeReadinessMethod(rec.readyConfig.Method) {
 		s.startExecutableReadiness(rec, incarnation)
 	}
 	if input != nil {

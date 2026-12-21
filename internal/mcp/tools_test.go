@@ -537,8 +537,8 @@ func TestExitReadinessMCPPropagationAndCompletion(t *testing.T) {
 		properties := tool.OutputSchema["properties"].(map[string]any)["process"].(map[string]any)["properties"].(map[string]any)["readiness"].(map[string]any)["properties"].(map[string]any)
 		readinessMethodsFromSchema = properties["method"].(map[string]any)["enum"].([]string)
 	}
-	if !containsString(readinessMethodsFromSchema, "exit") {
-		t.Fatalf("MCP readiness methods = %v, missing exit", readinessMethodsFromSchema)
+	if !containsString(readinessMethodsFromSchema, "exit") || !containsString(readinessMethodsFromSchema, "listen") {
+		t.Fatalf("MCP readiness methods = %v, missing exit or listen", readinessMethodsFromSchema)
 	}
 	encoded, err := json.Marshal(started)
 	if err != nil {

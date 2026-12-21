@@ -6,3 +6,4 @@ processes:
   web:
     # Hum never expands $PORT; sh does.
     argv: [sh, -c, 'exec python3 -m http.server "$PORT" --bind 127.0.0.1']
+    ready: {listen: true}

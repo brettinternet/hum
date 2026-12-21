@@ -19,8 +19,13 @@ import (
 	"unicode"
 
 	"hum/internal/output"
+	"hum/internal/process"
 	projectpkg "hum/internal/project"
 )
+
+func isProbeReadinessMethod(method string) bool {
+	return method == "exec" || method == "http" || method == "tcp" || method == "listen"
+}
 
 func validateReadinessConfig(input *ReadinessConfig) (*ReadinessConfig, *regexp.Regexp, error) {
 	if input == nil {
@@ -78,11 +83,15 @@ func validateReadinessConfig(input *ReadinessConfig) (*ReadinessConfig, *regexp.
 		if config.Match != "" || config.Target != "" || len(config.Argv) != 0 {
 			return nil, nil, fmt.Errorf("%w: readiness exit cannot include match, target, or exec argv", ErrInvalidRequest)
 		}
+	case "listen":
+		if config.Match != "" || config.Target != "" || len(config.Argv) != 0 {
+			return nil, nil, fmt.Errorf("%w: readiness listen cannot include match, target, or exec argv", ErrInvalidRequest)
+		}
 	default:
 		return nil, nil, fmt.Errorf("%w: unknown readiness method %q", ErrInvalidRequest, config.Method)
 	}
 	if (config.Method == "match" || config.Method == "exit") && config.Interval != 0 {
-		return nil, nil, fmt.Errorf("%w: readiness interval requires exec, http, or tcp readiness", ErrInvalidRequest)
+		return nil, nil, fmt.Errorf("%w: readiness interval requires exec, http, tcp, or listen readiness", ErrInvalidRequest)
 	}
 	if config.Method != "match" && config.Method != "exit" && config.Interval == 0 {
 		config.Interval = time.Second
@@ -263,7 +272,9 @@ type executableReadinessTracker struct {
 	target     string
 	argv       []string
 	interval   time.Duration
+	timeout    time.Duration
 	maxBytes   int
+	inspector  process.PortInspector
 	mu         sync.RWMutex
 	ready      bool
 	timedOut   bool
@@ -320,8 +331,12 @@ func (s *Supervisor) startExecutableReadiness(rec *record, incarnation uint64) {
 	env := append([]string(nil), rec.env...)
 	cwd := rec.cwd
 	limit := s.maxLineBytes
+	var inspector process.PortInspector
+	if config.Method == "listen" {
+		inspector, _ = rec.child.(process.PortInspector)
+	}
 	parent, cancel := context.WithTimeout(context.Background(), config.Timeout)
-	tracker := &executableReadinessTracker{method: config.Method, target: config.Target, argv: argv, interval: config.Interval, maxBytes: limit, cancel: cancel, done: make(chan struct{})}
+	tracker := &executableReadinessTracker{method: config.Method, target: config.Target, argv: argv, interval: config.Interval, timeout: config.Timeout, maxBytes: limit, inspector: inspector, cancel: cancel, done: make(chan struct{})}
 	rec.execTracker = tracker
 	s.mu.Unlock()
 	go func() {
@@ -336,6 +351,9 @@ func (s *Supervisor) startExecutableReadiness(rec *record, incarnation uint64) {
 		if errors.Is(parent.Err(), context.DeadlineExceeded) {
 			tracker.mu.Lock()
 			tracker.timedOut = true
+			if tracker.method == "listen" && tracker.diagnostic == "" {
+				tracker.diagnostic = fmt.Sprintf("no TCP listener held by the process within %s", tracker.timeout)
+			}
 			tracker.mu.Unlock()
 			s.emitLifecycle(rec, "startup_failure", "readiness timeout", s.now(), nil)
 		}
@@ -360,9 +378,12 @@ func (s *Supervisor) probeUntilReady(parent context.Context, tracker *executable
 		}
 		var diagnostic string
 		var exitErr error
-		if tracker.method == "exec" {
+		switch tracker.method {
+		case "exec":
 			diagnostic, exitErr = runReadinessProbe(parent, tracker.argv, cwd, env, tracker.maxBytes)
-		} else {
+		case "listen":
+			diagnostic, exitErr = runListenReadinessProbe(parent, tracker.inspector, tracker.maxBytes)
+		default:
 			diagnostic, exitErr = runNetworkReadinessProbe(parent, tracker.method, tracker.target, tracker.maxBytes)
 		}
 		if exitErr == nil {
@@ -384,6 +405,53 @@ func (s *Supervisor) probeUntilReady(parent context.Context, tracker *executable
 		}
 		completed = true
 	}
+}
+
+func runListenReadinessProbe(parent context.Context, inspector process.PortInspector, maxBytes int) (string, error) {
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
+	if inspector == nil {
+		const message = "process group listener inspection is unavailable"
+		return capProbeDiagnostic(message, maxBytes), errors.New(message)
+	}
+	attempt := time.Second
+	if deadline, ok := parent.Deadline(); ok && time.Until(deadline) < attempt {
+		attempt = time.Until(deadline)
+	}
+	if attempt <= 0 {
+		return "", context.DeadlineExceeded
+	}
+	ctx, cancel := context.WithTimeout(parent, attempt)
+	defer cancel()
+	ports := inspector.InspectPorts(ctx)
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if len(ports.Listeners) > 0 {
+			return "", nil
+		}
+		return capProbeDiagnostic(ctxErr.Error(), maxBytes), ctxErr
+	}
+	switch ports.State {
+	case process.PortsAvailable, process.PortsPartial:
+		if len(ports.Listeners) > 0 {
+			return "", nil
+		}
+		if ports.State == process.PortsAvailable {
+			return "", errors.New("no TCP listener observed")
+		}
+	}
+	diagnostic := strings.TrimSpace(ports.Diagnostic)
+	if diagnostic == "" {
+		if ports.State != "" {
+			diagnostic = "listener inspection " + ports.State
+		} else {
+			diagnostic = "listener inspection unavailable"
+		}
+	}
+	return capProbeDiagnostic(diagnostic, maxBytes), errors.New(diagnostic)
 }
 
 // newLaunchReadinessTracker starts match or exit readiness for one

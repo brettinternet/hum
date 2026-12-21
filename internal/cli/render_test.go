@@ -528,6 +528,41 @@ func TestReadinessHTTPAndTCPRender(t *testing.T) {
 	}
 }
 
+func TestReadinessListenRender(t *testing.T) {
+	process := app.Process{
+		Name: "web", Source: "manifest", Root: "/project", Cwd: "/project", State: app.StateRunning,
+		Argv: []string{"web"}, Readiness: &app.Readiness{Method: "listen", Interval: time.Second, State: app.ReadinessReady},
+	}
+	var statusHuman bytes.Buffer
+	if err := renderStatusHuman(&statusHuman, process); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(statusHuman.String(), "readiness_method: listen\n") || strings.Contains(statusHuman.String(), "readiness_target") {
+		t.Fatalf("human status = %q, want readiness_method: listen without target", statusHuman.String())
+	}
+	var fullList bytes.Buffer
+	if err := renderListHuman(&fullList, []app.Process{process}, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fullList.String(), "readiness_method=listen") || strings.Contains(fullList.String(), "readiness_target=") {
+		t.Fatalf("full list = %q, want readiness_method=listen without target", fullList.String())
+	}
+	statusEncoded, err := json.Marshal(statusJSONFor(process))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(statusEncoded), `"readiness_method":"listen"`) || strings.Contains(string(statusEncoded), `"readiness_target"`) {
+		t.Fatalf("status JSON = %s, want readiness_method=listen without target", statusEncoded)
+	}
+	listEncoded, err := json.Marshal(listJSON{Processes: []listProcessJSON{processJSON(process)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(listEncoded), `"readiness_method":"listen"`) || strings.Contains(string(listEncoded), `"readiness_target"`) {
+		t.Fatalf("list JSON = %s, want readiness_method=listen without target", listEncoded)
+	}
+}
+
 func TestStatusHumanRetainsReadinessDetails(t *testing.T) {
 	process := app.Process{
 		Name: "api", Source: "manifest", Root: "/project", Cwd: "/project", State: app.StateRunning,

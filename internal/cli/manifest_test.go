@@ -38,6 +38,40 @@ func writeManifestCLITestFile(t *testing.T, root, contents string) {
 	}
 }
 
+func TestListenReadinessAdapterAndRendering(t *testing.T) {
+	definition := project.Definition{
+		Name: "web", Source: "manifest", Cwd: "/project", Argv: []string{"web"},
+		Ready: &project.ReadyDefinition{Listen: true, Interval: 250 * time.Millisecond, Timeout: 5 * time.Second},
+	}
+	ready := readinessConfig(definition)
+	if ready == nil || ready.Method != "listen" || ready.Target != "" || ready.Interval != 250*time.Millisecond || ready.Timeout != 5*time.Second {
+		t.Fatalf("protocol readiness config = %#v, want listen", ready)
+	}
+	manifest := manifestProcess(definition, "/project")
+	if manifest.Readiness == nil || manifest.Readiness.Method != "listen" || manifest.Readiness.Target != "" {
+		t.Fatalf("manifest process readiness = %#v, want listen", manifest.Readiness)
+	}
+	sharedDefinition := cliOrchestrateDefinition(definition)
+	if sharedDefinition.Ready == nil || sharedDefinition.Ready.Method != "listen" || sharedDefinition.Ready.Target != "" {
+		t.Fatalf("orchestrator readiness = %#v, want listen", sharedDefinition.Ready)
+	}
+	process := app.Process{
+		Name: "web", Source: "manifest", Root: "/project", Cwd: "/project",
+		Argv: []string{"web"}, State: app.StateRunning, StopGraceInherited: true,
+		Readiness: &app.Readiness{Method: "listen", Interval: 250 * time.Millisecond, State: app.ReadinessReady},
+	}
+	converted := cliAppProcess(cliOrchestrateProcess(process))
+	if converted.Readiness == nil || converted.Readiness.Method != "listen" || converted.Readiness.Target != "" || converted.Readiness.State != app.ReadinessReady {
+		t.Fatalf("readiness round-trip = %#v", converted.Readiness)
+	}
+	drifted := process
+	drifted.Readiness = &app.Readiness{Method: "tcp", Target: "127.0.0.1:8080", State: app.ReadinessReady}
+	changed := orchestrate.DefinitionChangedFields("/project", sharedDefinition, cliOrchestrateProcess(drifted))
+	if !reflect.DeepEqual(changed, []string{"readiness_listen", "readiness_tcp"}) {
+		t.Fatalf("drift changed fields = %v, want [readiness_listen readiness_tcp]", changed)
+	}
+}
+
 func TestExitReadinessAdapterAndRendering(t *testing.T) {
 	exitCode := 0
 	definition := project.Definition{

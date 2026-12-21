@@ -69,6 +69,110 @@ processes:
 	}
 }
 
+func TestListenReadinessAcrossProjectRoots(t *testing.T) {
+	lifecycleRequireUnix(t)
+	t.Parallel()
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not found: %v", err)
+	}
+	hum := integrationHum(t)
+	runtimeDir := testutil.RuntimeDir(t)
+	env := testutil.RuntimeEnv(runtimeDir)
+
+	makeRoot := func() string {
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	rootA, rootB, rootC := makeRoot(), makeRoot(), makeRoot()
+	t.Cleanup(func() { _ = testutil.Run(t, hum, rootA, env, "shutdown", "--stop-processes") })
+
+	portA, portB := freeTCPPort(t), freeTCPPort(t)
+	for portB == portA {
+		portB = freeTCPPort(t)
+	}
+	manifest := fmt.Sprintf(`version: 1
+environment:
+  files: [.env, {path: .env.local, required: false}]
+processes:
+  web:
+    argv: [/bin/sh, -c, 'exec %s -m http.server "$PORT" --bind 127.0.0.1']
+    ready:
+      listen: true
+      interval: 25ms
+      timeout: 10s
+`, python3)
+	for _, root := range []string{rootA, rootB, rootC} {
+		if err := os.WriteFile(filepath.Join(root, "hum.yaml"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".env"), []byte(fmt.Sprintf("PORT=%d\n", portA)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(rootB, ".env.local"), []byte(fmt.Sprintf("PORT=%d\n", portB)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	upA := testutil.Run(t, hum, rootA, env, "up", "--detach")
+	if upA.Code != 0 || upA.Err != nil || !strings.Contains(upA.Stderr, "web: ready") {
+		t.Fatalf("rootA up: code=%d err=%v stdout=%q stderr=%q", upA.Code, upA.Err, upA.Stdout, upA.Stderr)
+	}
+	upB := testutil.Run(t, hum, rootB, env, "up", "--detach")
+	if upB.Code != 0 || upB.Err != nil || !strings.Contains(upB.Stderr, "web: ready") {
+		t.Fatalf("rootB up: code=%d err=%v stdout=%q stderr=%q", upB.Code, upB.Err, upB.Stdout, upB.Stderr)
+	}
+
+	for _, tc := range []struct {
+		name string
+		root string
+		port int
+	}{
+		{"rootA", rootA, portA},
+		{"rootB", rootB, portB},
+	} {
+		status := testutil.Run(t, hum, tc.root, env, "status", "web", "--json")
+		if status.Code != 0 || status.Err != nil {
+			t.Fatalf("%s status: code=%d err=%v stdout=%q stderr=%q", tc.name, status.Code, status.Err, status.Stdout, status.Stderr)
+		}
+		var payload struct {
+			Readiness       string `json:"readiness"`
+			ReadinessMethod string `json:"readiness_method"`
+			ReadinessTarget string `json:"readiness_target"`
+			Ports           *struct {
+				State     string `json:"state"`
+				Listeners []struct {
+					Port int `json:"port"`
+				} `json:"listeners"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(status.Stdout)), &payload); err != nil {
+			t.Fatalf("%s status decode: %v; stdout=%q", tc.name, err, status.Stdout)
+		}
+		if payload.Readiness != "ready" || payload.ReadinessMethod != "listen" || payload.ReadinessTarget != "" {
+			t.Fatalf("%s status readiness = %+v", tc.name, payload)
+		}
+		if payload.Ports == nil || len(payload.Ports.Listeners) == 0 || payload.Ports.Listeners[0].Port != tc.port {
+			t.Fatalf("%s status ports = %+v, want port %d", tc.name, payload.Ports, tc.port)
+		}
+	}
+
+	// rootC shares the manifest and .env (PORT=portA) without a .env.local override,
+	// so its server fails to bind while rootA is serving on portA.
+	upC := testutil.Run(t, hum, rootC, env, "up", "--detach")
+	if upC.Code == 0 || strings.Contains(upC.Stderr, "web: ready") {
+		t.Fatalf("rootC up unexpectedly succeeded: code=%d stdout=%q stderr=%q", upC.Code, upC.Stdout, upC.Stderr)
+	}
+	// Verify rootA is still running and ready.
+	statusA := testutil.Run(t, hum, rootA, env, "status", "web", "--json")
+	if statusA.Code != 0 || !strings.Contains(statusA.Stdout, `"readiness":"ready"`) {
+		t.Fatalf("rootA status after rootC failure: code=%d stdout=%q stderr=%q", statusA.Code, statusA.Stdout, statusA.Stderr)
+	}
+}
+
 func TestManifestTCPReadiness(t *testing.T) {
 	lifecycleRequireUnix(t)
 	t.Parallel()

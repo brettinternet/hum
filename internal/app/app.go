@@ -813,7 +813,7 @@ func (r *record) snapshotLocked() Process {
 			if _, timedOut, _, _ := r.tracker.snapshot(); timedOut {
 				model.Readiness.State, model.Readiness.Diagnostic = ReadinessTimedOut, fmt.Sprintf("process did not exit within %s", r.readyConfig.Timeout)
 			}
-		case r.readyConfig.Method == "exec" || r.readyConfig.Method == "http" || r.readyConfig.Method == "tcp":
+		case isProbeReadinessMethod(r.readyConfig.Method):
 			model.Readiness = r.executableReadinessLocked()
 		default:
 			ready, timedOut, cursor, at := r.tracker.snapshot()
@@ -839,7 +839,7 @@ func (r *record) snapshotLocked() Process {
 				at = r.result.ExitedAt
 			}
 			model.Readiness = &Readiness{Method: "exit", State: state, Time: at}
-		} else if r.readyConfig.Method == "exec" || r.readyConfig.Method == "http" || r.readyConfig.Method == "tcp" {
+		} else if isProbeReadinessMethod(r.readyConfig.Method) {
 			model.Readiness = r.executableReadinessLocked()
 		} else if r.relaunchPending || r.relaunchExhausted {
 			model.Readiness = &Readiness{Method: "match", State: ReadinessStarting, Match: r.readyConfig.Match}

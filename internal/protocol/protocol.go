@@ -244,10 +244,12 @@ func (r *ShutdownRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ReadinessConfig describes output matching, a direct executable, or a native
-// network target. Method "exit" waits for successful process completion and
-// has no target, argv, match, or interval. Timeout and interval use the standard
-// duration JSON number on the wire.
+// ReadinessConfig describes output matching, a direct executable, a native
+// network target, successful process completion, or TCP listener observation.
+// Method "exit" waits for successful process completion and has no target,
+// argv, match, or interval. Method "listen" waits for at least one TCP
+// listener in the process group and has no target, argv, or match. Timeout and
+// interval use the standard duration JSON number on the wire.
 type ReadinessConfig struct {
 	Method   string        `json:"method,omitempty"`
 	Target   string        `json:"target,omitempty"`

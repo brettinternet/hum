@@ -56,7 +56,7 @@ Matching ignores ANSI color codes. Output stays raw.
 ## Manifest notes
 
 - `after` lists prerequisites. Each must declare `ready`. Dependents start only after their prerequisites are ready.
-- Readiness: `match` (log regex), `exec` (command exits 0), `http` (GET returns 2xx), `tcp` (connection accepted), or `exit: 0` for setup steps that must finish first.
+- Readiness: `match` (log regex), `exec` (command exits 0), `http` (GET returns 2xx), `tcp` (connection accepted), `listen: true` (process group holds any TCP listener; use for single-listener processes whose port varies per worktree, keeping `http`/`tcp` for fixed targets and `match`/`exec` for HTTP 2xx or specific-port checks), or `exit: 0` for setup steps that must finish first.
 - `restart: on-failure` retries crashes after 1s, 2s, 4s, 8s, and 16s, then gives up. The default is `never`. While retrying, `up` reports `recovery_pending`. Retries reuse the old definition.
 - `stop_grace` sets the wait between TERM and KILL.
 - Leave `tty` off unless a tool needs a terminal. Prefer a non-interactive flag such as `--yes` or `CI=1`.

@@ -58,7 +58,7 @@ func stringProperty(description string) map[string]any {
 	return map[string]any{"type": "string", "description": description}
 }
 
-var readinessMethods = []string{"match", "exec", "http", "tcp", "exit"}
+var readinessMethods = []string{"match", "exec", "http", "tcp", "exit", "listen"}
 
 func (s *Server) toolDefinitions() []toolDefinition {
 	root := stringProperty("Project dir. Omit with global scope; else required.")

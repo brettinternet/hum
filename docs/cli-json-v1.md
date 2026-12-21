@@ -79,8 +79,9 @@ Command-specific meanings are in [design.md](design.md).
 values, a whole environment, or a list of keys. `summary` has integer `pass`, `warn`, `fail`, and
 `info`. `ok` is false exactly when a check is `FAIL`; warnings keep exit 0.
 
-Readiness: `readiness_method` is `match`, `exec`, `http`, `tcp`, or `exit`. `http` and `tcp` also
-carry the literal `readiness_target`, which never expands variables. `ready: {exit: 0}` reports a
+Readiness: `readiness_method` is `match`, `exec`, `http`, `tcp`, `exit`, or `listen`. `http` and
+`tcp` also carry the literal `readiness_target`, which never expands variables; `listen` has no
+`readiness_target` and reports drift as `readiness_listen`. `ready: {exit: 0}` reports a
 successful exit as readiness `ready` and outcome `completed`; a nonzero exit, signal, or stop is
 `exited_before_ready`.
 `readiness` is `starting`, `ready`, `timed_out`, or `running_unverified`. `timed_out` means the

@@ -142,9 +142,10 @@ A process listed in `after` waits until this check passes:
 | a command exits 0 | `ready: {exec: [pg_isready, -h, localhost]}` |
 | an HTTP GET returns 2xx | `ready: {http: "http://127.0.0.1:3000/readyz"}` |
 | a TCP port accepts | `ready: {tcp: "127.0.0.1:5432"}` |
+| the process holds a TCP listener | `ready: {listen: true}` |
 | the process itself exits 0 | `ready: {exit: 0}` |
 
-`exec`, `http`, and `tcp` checks retry every `interval` (1s). Every method gives up after `timeout` (30s); `hum status` then shows readiness `timed_out` with the reason. They run only at startup; Hum does not monitor health. HTTP and TCP targets must use an IP address or `localhost`.
+`exec`, `http`, `tcp`, and `listen` checks retry every `interval` (1s). Every method gives up after `timeout` (30s); `hum status` then shows readiness `timed_out` with the reason. They run only at startup; Hum does not monitor health. HTTP and TCP targets must use an IP address or `localhost`. Use `listen: true` for a single-listener process Hum supervises directly when the port varies per worktree (for example via `.env.local`) or falls back to another port; any TCP listener in the process group satisfies it. Keep literal `http`/`tcp` for fixed addresses such as container port-forwards, or use `match`/`exec` when a per-worktree port needs an HTTP 2xx or specific port check.
 
 Use `exit: 0` for setup steps such as migrations:
 
