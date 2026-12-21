@@ -133,6 +133,13 @@ This searches every scope; `scope: "global"` and explicit `all: false` cannot be
 Matching Hum groups include their filtered listener snapshot. Incomplete groups are listed separately so a
 negative result is not mistaken for a complete search; foreign processes are never identified or reported.
 
+When `up` reports a process `ready` through a local `http` or `tcp` probe whose port is held by a Hum
+process in another project (or global scope), the result includes
+`readiness_target_holder: {"project_root": "...", "name": "..."}` (and human `hum up` prints one stderr
+line). Readiness and exit code stay unchanged, since sharing a service across worktrees can be intentional;
+if it was not, stop the other worktree's process or override this worktree's port and probe target before
+verifying against it.
+
 Full argument, result, error, and MCP tool annotation (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) semantics: [MCP adapter](design.md#mcp-adapter).
 

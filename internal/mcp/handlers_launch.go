@@ -248,9 +248,10 @@ type launchResult struct {
 	ChangedFields []string          `json:"changed_fields,omitempty"`
 	// EnvironmentChanged reports a kept process whose manifest environment
 	// differs from the current manifest.
-	EnvironmentChanged bool                      `json:"environment_changed,omitempty"`
-	Guidance           string                    `json:"guidance,omitempty"`
-	RecentOutput       *orchestrate.RecentOutput `json:"recent_output,omitempty"`
+	EnvironmentChanged    bool                               `json:"environment_changed,omitempty"`
+	Guidance              string                             `json:"guidance,omitempty"`
+	RecentOutput          *orchestrate.RecentOutput          `json:"recent_output,omitempty"`
+	ReadinessTargetHolder *orchestrate.ReadinessTargetHolder `json:"readiness_target_holder,omitempty"`
 }
 
 func (s *Server) up(ctx context.Context, resolution Resolution, input commonInput) (any, error) {
@@ -375,6 +376,17 @@ func (s *Server) up(ctx context.Context, resolution Resolution, input commonInpu
 		},
 		IsNotFound:   func(err error) bool { return mapError(err).Code == string(protocol.ErrorNotFound) },
 		RecentOutput: mcpRecentOutputReader(client, resolution),
+		LookupPort: func(ctx context.Context, port uint16) (orchestrate.PortLookupResult, error) {
+			processes, incomplete, lookupErr := client.PortLookup(ctx, protocol.PortLookupRequest{Op: protocol.OpPortLookup, Port: int(port)})
+			if lookupErr != nil {
+				return orchestrate.PortLookupResult{}, lookupErr
+			}
+			holders := make([]orchestrate.PortHolder, 0, len(processes))
+			for _, process := range processes {
+				holders = append(holders, orchestrate.PortHolder{Scope: process.Scope, Root: process.Root, Name: process.Name})
+			}
+			return orchestrate.PortLookupResult{Holders: holders, Incomplete: len(incomplete) != 0}, nil
+		},
 		List: func(ctx context.Context) ([]orchestrate.Process, error) {
 			processes, err := client.List(ctx, protocol.ListRequest{Op: protocol.OpList, Scope: resolution.Scope, Cwd: resolution.Root, IncludeCompleted: true})
 			if err != nil {

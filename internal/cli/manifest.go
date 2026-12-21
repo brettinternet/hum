@@ -322,36 +322,37 @@ func mergeManifestProcesses(manifest manifestState, running []app.Process) []app
 // Error is deliberately a string so every result remains easy to consume as
 // one NDJSON object without exposing daemon internals.
 type manifestLaunchResult struct {
-	Name                string                    `json:"name"`
-	SessionID           string                    `json:"session_id,omitempty"`
-	ProjectSelector     string                    `json:"-"`
-	Outcome             string                    `json:"outcome"`
-	Source              string                    `json:"source"`
-	Argv                []string                  `json:"argv"`
-	State               string                    `json:"state,omitempty"`
-	PID                 *int                      `json:"pid,omitempty"`
-	LaunchCursor        *uint64                   `json:"launch_cursor,omitempty"`
-	Readiness           string                    `json:"readiness,omitempty"`
-	ReadinessMatch      string                    `json:"readiness_match,omitempty"`
-	ReadinessConfigured bool                      `json:"-"`
-	ReadinessMethod     string                    `json:"readiness_method,omitempty"`
-	ReadinessTarget     string                    `json:"readiness_target,omitempty"`
-	ReadinessArgv       []string                  `json:"readiness_argv,omitempty"`
-	ReadinessInterval   time.Duration             `json:"readiness_interval,omitempty"`
-	ReadinessDiagnostic string                    `json:"readiness_diagnostic,omitempty"`
-	ReadyCursor         *uint64                   `json:"ready_cursor,omitempty"`
-	BlockedBy           []string                  `json:"blocked_by,omitempty"`
-	ExistingState       string                    `json:"existing_state,omitempty"`
-	ChangedFields       []string                  `json:"changed_fields,omitempty"`
-	EnvironmentChanged  bool                      `json:"environment_changed,omitempty"`
-	Guidance            string                    `json:"guidance,omitempty"`
-	Restart             string                    `json:"restart"`
-	Relaunches          int                       `json:"relaunches"`
-	NextLaunchAt        *time.Time                `json:"next_launch_at,omitempty"`
-	Error               string                    `json:"error,omitempty"`
-	ExitCode            *int                      `json:"exit_code,omitempty"`
-	Signal              *protocol.SignalInfo      `json:"signal,omitempty"`
-	RecentOutput        *orchestrate.RecentOutput `json:"recent_output,omitempty"`
+	Name                  string                             `json:"name"`
+	SessionID             string                             `json:"session_id,omitempty"`
+	ProjectSelector       string                             `json:"-"`
+	Outcome               string                             `json:"outcome"`
+	Source                string                             `json:"source"`
+	Argv                  []string                           `json:"argv"`
+	State                 string                             `json:"state,omitempty"`
+	PID                   *int                               `json:"pid,omitempty"`
+	LaunchCursor          *uint64                            `json:"launch_cursor,omitempty"`
+	Readiness             string                             `json:"readiness,omitempty"`
+	ReadinessMatch        string                             `json:"readiness_match,omitempty"`
+	ReadinessConfigured   bool                               `json:"-"`
+	ReadinessMethod       string                             `json:"readiness_method,omitempty"`
+	ReadinessTarget       string                             `json:"readiness_target,omitempty"`
+	ReadinessArgv         []string                           `json:"readiness_argv,omitempty"`
+	ReadinessInterval     time.Duration                      `json:"readiness_interval,omitempty"`
+	ReadinessDiagnostic   string                             `json:"readiness_diagnostic,omitempty"`
+	ReadyCursor           *uint64                            `json:"ready_cursor,omitempty"`
+	BlockedBy             []string                           `json:"blocked_by,omitempty"`
+	ExistingState         string                             `json:"existing_state,omitempty"`
+	ChangedFields         []string                           `json:"changed_fields,omitempty"`
+	EnvironmentChanged    bool                               `json:"environment_changed,omitempty"`
+	Guidance              string                             `json:"guidance,omitempty"`
+	Restart               string                             `json:"restart"`
+	Relaunches            int                                `json:"relaunches"`
+	NextLaunchAt          *time.Time                         `json:"next_launch_at,omitempty"`
+	Error                 string                             `json:"error,omitempty"`
+	ExitCode              *int                               `json:"exit_code,omitempty"`
+	Signal                *protocol.SignalInfo               `json:"signal,omitempty"`
+	RecentOutput          *orchestrate.RecentOutput          `json:"recent_output,omitempty"`
+	ReadinessTargetHolder *orchestrate.ReadinessTargetHolder `json:"readiness_target_holder,omitempty"`
 }
 
 // MarshalJSON keeps a configured empty readiness matcher visible. The matcher
@@ -562,6 +563,10 @@ func cliManifestLaunchResult(definition project.Definition, shared orchestrate.R
 	result.EnvironmentChanged = shared.EnvironmentChanged
 	result.Guidance = shared.Guidance
 	result.RecentOutput = shared.RecentOutput
+	if shared.ReadinessTargetHolder != nil {
+		holder := *shared.ReadinessTargetHolder
+		result.ReadinessTargetHolder = &holder
+	}
 	if shared.Error != nil {
 		result.Error = shared.Error.Error()
 	}
@@ -574,6 +579,10 @@ func cliSharedLaunchResult(definition project.Definition, result manifestLaunchR
 		BlockedBy: append([]string(nil), result.BlockedBy...), ExistingState: result.ExistingState,
 		ChangedFields: append([]string(nil), result.ChangedFields...), Guidance: result.Guidance,
 		RecentOutput: result.RecentOutput, EnvironmentChanged: result.EnvironmentChanged,
+	}
+	if result.ReadinessTargetHolder != nil {
+		holder := *result.ReadinessTargetHolder
+		shared.ReadinessTargetHolder = &holder
 	}
 	if shared.Name == "" {
 		shared.Name = definition.Name

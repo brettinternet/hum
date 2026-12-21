@@ -149,6 +149,35 @@ func manifestProgressEnvironmentHint(result manifestLaunchResult) string {
 	return "; environment changed; run " + manifestProgressText(result.Guidance)
 }
 
+func manifestReadinessTargetHolderLine(result manifestLaunchResult) string {
+	if result.ReadinessTargetHolder == nil {
+		return ""
+	}
+	target := manifestProgressText(result.ReadinessTarget)
+	holderName := manifestProgressText(result.ReadinessTargetHolder.Name)
+	location := "in " + manifestProgressText(result.ReadinessTargetHolder.ProjectRoot)
+	if result.ReadinessTargetHolder.ProjectRoot == "" {
+		location = "in global scope"
+	}
+	return fmt.Sprintf("hum up: %s: ready, but %s is held by %s %s", manifestProgressText(result.Name), target, holderName, location)
+}
+
+func writeManifestReadinessTargetHolders(w io.Writer, results []manifestLaunchResult) error {
+	if w == nil {
+		return nil
+	}
+	for _, result := range results {
+		line := manifestReadinessTargetHolderLine(result)
+		if line == "" {
+			continue
+		}
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func manifestProgressTerminalOutcomeLine(result manifestLaunchResult, colors colorPolicy) string {
 	prefix := "hum up: " + manifestProgressText(result.Name) + ": "
 	switch result.Outcome {

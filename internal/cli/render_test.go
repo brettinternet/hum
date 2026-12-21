@@ -4,14 +4,18 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/creack/pty"
+	urfavecli "github.com/urfave/cli/v3"
 	"hum/internal/app"
+	"hum/internal/orchestrate"
 	"hum/internal/output"
 	"hum/internal/project"
 	"hum/internal/protocol"
@@ -887,4 +891,99 @@ func outputCursorPointer(value uint64) *output.Cursor {
 
 func uint64Pointer(value uint64) *uint64 {
 	return &value
+}
+
+func TestUpReadinessTargetHolder(t *testing.T) {
+	root := "/src/worktree-b"
+	otherRoot := "/src/app"
+	manifest := manifestState{
+		root: root,
+		byName: map[string]project.Definition{
+			"web":        {Name: "web", Source: "manifest", Cwd: root, Argv: []string{"web"}, Ready: &project.ReadyDefinition{TCP: "127.0.0.1:18810"}},
+			"api":        {Name: "api", Source: "manifest", Cwd: root, Argv: []string{"api"}, Ready: &project.ReadyDefinition{HTTP: "http://localhost:18810/health"}},
+			"incomplete": {Name: "incomplete", Source: "manifest", Cwd: root, Argv: []string{"incomplete"}, Ready: &project.ReadyDefinition{TCP: "127.0.0.1:18811"}},
+			"remote":     {Name: "remote", Source: "manifest", Cwd: root, Argv: []string{"remote"}, Ready: &project.ReadyDefinition{TCP: "192.0.2.5:18812"}},
+			"matcher":    {Name: "matcher", Source: "manifest", Cwd: root, Argv: []string{"matcher"}, Ready: &project.ReadyDefinition{Match: "ready"}},
+		},
+	}
+	names := []string{"api", "incomplete", "matcher", "remote", "web"}
+	lookedUp := make(map[uint16]int)
+	results, err := manifestUpScheduleWithOps(context.Background(), &urfavecli.Command{Name: "up"}, manifest, names, 0, nil, manifestUpScheduleOps{
+		start: func(_ context.Context, def project.Definition) (manifestLaunchResult, app.Process, time.Time) {
+			cfg := readinessConfig(def)
+			proc := app.Process{
+				Name: def.Name, Source: def.Source, Root: root, Cwd: def.Cwd, Argv: def.Argv,
+				State: app.StateRunning, PID: 10, LaunchCursor: 1,
+				Readiness: &app.Readiness{Method: cfg.Method, Target: cfg.Target, Match: cfg.Match, State: app.ReadinessStarting},
+			}
+			return manifestLaunchResultFor(def, proc, "started"), proc, time.Now()
+		},
+		readiness: func(_ context.Context, def project.Definition, proc app.Process, outcome string, _ time.Duration) (manifestLaunchResult, error) {
+			cfg := readinessConfig(def)
+			proc.Readiness = &app.Readiness{Method: cfg.Method, Target: cfg.Target, Match: cfg.Match, State: app.ReadinessReady}
+			return manifestLaunchResultFor(def, proc, outcome), nil
+		},
+		lookupPort: func(_ context.Context, port uint16) (orchestrate.PortLookupResult, error) {
+			lookedUp[port]++
+			if port == 18810 {
+				return orchestrate.PortLookupResult{Holders: []orchestrate.PortHolder{{Scope: protocol.ScopeProject, Root: otherRoot, Name: "web"}}}, nil
+			}
+			if port == 18811 {
+				return orchestrate.PortLookupResult{Holders: []orchestrate.PortHolder{{Scope: protocol.ScopeProject, Root: otherRoot, Name: "other"}}, Incomplete: true}, nil
+			}
+			return orchestrate.PortLookupResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("manifestUpScheduleWithOps: %v", err)
+	}
+	if !reflect.DeepEqual(lookedUp, map[uint16]int{18810: 1, 18811: 1}) {
+		t.Fatalf("looked up ports = %v, want {18810: 1, 18811: 1}", lookedUp)
+	}
+	if exitErr := aggregateManifestExit(results); exitErr != nil {
+		t.Fatalf("unexpected non-zero exit for foreign/incomplete holder: %v", exitErr)
+	}
+
+	var stderr bytes.Buffer
+	if err := writeManifestReadinessTargetHolders(&stderr, results); err != nil {
+		t.Fatal(err)
+	}
+	wantStderr := "" +
+		"hum up: api: ready, but http://localhost:18810/health is held by web in /src/app\n" +
+		"hum up: web: ready, but 127.0.0.1:18810 is held by web in /src/app\n"
+	if stderr.String() != wantStderr {
+		t.Fatalf("stderr =\n%q\nwant:\n%q", stderr.String(), wantStderr)
+	}
+
+	for _, res := range results {
+		encoded, err := json.Marshal(manifestResultJSON(res))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		holder, present := fields["readiness_target_holder"]
+		switch res.Name {
+		case "web", "api":
+			want := map[string]any{"project_root": otherRoot, "name": "web"}
+			if !present || !reflect.DeepEqual(holder, want) {
+				t.Fatalf("%s readiness_target_holder = %#v (present=%t), want %#v", res.Name, holder, present, want)
+			}
+		default:
+			if present {
+				t.Fatalf("%s unexpectedly serialized readiness_target_holder: %s", res.Name, encoded)
+			}
+		}
+	}
+
+	globalLine := manifestReadinessTargetHolderLine(manifestLaunchResult{
+		Name:                  "edge",
+		ReadinessTarget:       "127.0.0.1:443",
+		ReadinessTargetHolder: &orchestrate.ReadinessTargetHolder{ProjectRoot: "", Name: "proxy"},
+	})
+	if globalLine != "hum up: edge: ready, but 127.0.0.1:443 is held by proxy in global scope" {
+		t.Fatalf("global holder line = %q", globalLine)
+	}
 }

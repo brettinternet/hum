@@ -14,6 +14,89 @@ import (
 	"hum/internal/protocol"
 )
 
+type upReadinessHolderClient struct {
+	*fakeClient
+	ports      map[int][]protocol.Process
+	incomplete map[int][]protocol.PortLookupIncomplete
+	calls      map[int]int
+}
+
+func (c *upReadinessHolderClient) PortLookup(_ context.Context, req protocol.PortLookupRequest) ([]protocol.Process, []protocol.PortLookupIncomplete, error) {
+	if c.calls == nil {
+		c.calls = make(map[int]int)
+	}
+	c.calls[req.Port]++
+	return append([]protocol.Process(nil), c.ports[req.Port]...), append([]protocol.PortLookupIncomplete(nil), c.incomplete[req.Port]...), nil
+}
+
+func TestUpReadinessTargetHolder(t *testing.T) {
+	otherRoot := filepath.Join(t.TempDir(), "other")
+	client := &upReadinessHolderClient{
+		fakeClient: &fakeClient{readyBeforeWait: true},
+		ports: map[int][]protocol.Process{
+			18810: {{Name: "web", Scope: protocol.ScopeProject, Root: otherRoot, State: protocol.StateRunning}},
+			18811: {{Name: "other", Scope: protocol.ScopeProject, Root: otherRoot, State: protocol.StateRunning}},
+		},
+		incomplete: map[int][]protocol.PortLookupIncomplete{
+			18811: {{Name: "uncertain", Scope: protocol.ScopeGlobal, State: "denied", Diagnostic: "permission denied"}},
+		},
+	}
+	defs := []Definition{
+		{Name: "web", Source: "manifest", Cwd: ".", Argv: []string{"web"}, Ready: &protocol.ReadinessConfig{Method: "tcp", Target: "127.0.0.1:18810"}},
+		{Name: "api", Source: "manifest", Cwd: ".", Argv: []string{"api"}, Ready: &protocol.ReadinessConfig{Method: "http", Target: "http://localhost:18810/health"}},
+		{Name: "incomplete", Source: "manifest", Cwd: ".", Argv: []string{"incomplete"}, Ready: &protocol.ReadinessConfig{Method: "tcp", Target: "127.0.0.1:18811"}},
+		{Name: "remote", Source: "manifest", Cwd: ".", Argv: []string{"remote"}, Ready: &protocol.ReadinessConfig{Method: "tcp", Target: "192.0.2.5:18812"}},
+		{Name: "matcher", Source: "manifest", Cwd: ".", Argv: []string{"matcher"}, Ready: &protocol.ReadinessConfig{Method: "match", Match: "ready"}},
+	}
+	server, root, _ := newTestServer(t, defs, client.fakeClient)
+	server.opts.ClientFactory = func(context.Context, bool) (Client, error) { return client, nil }
+
+	params := outputJSONValue(t, toolsCallParams(root, "up", nil))
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, rpcErr := server.handleRequest(context.Background(), rpcRequest{JSONRPC: "2.0", ID: json.RawMessage(`"holder"`), Method: "tools/call", Params: encoded})
+	if rpcErr != nil {
+		t.Fatalf("RPC: %#v", rpcErr)
+	}
+	toolResult, ok := value.(callToolResult)
+	if !ok || toolResult.IsError || toolResult.StructuredContent == nil {
+		t.Fatalf("MCP up failed: %#v", value)
+	}
+	for _, definition := range server.toolDefinitions() {
+		if definition.Name == "up" {
+			schema := outputJSONValue(t, definition.OutputSchema).(map[string]any)
+			content := outputJSONValue(t, toolResult.StructuredContent)
+			if err := checkOutputSchema(schema, content, "up"); err != nil {
+				t.Fatalf("up outputSchema rejected readiness_target_holder: %v; content=%#v", err, content)
+			}
+		}
+	}
+	if !reflect.DeepEqual(client.calls, map[int]int{18810: 1, 18811: 1}) {
+		t.Fatalf("PortLookup calls = %v, want {18810: 1, 18811: 1}", client.calls)
+	}
+
+	content := outputJSONValue(t, toolResult.StructuredContent).(map[string]any)
+	results := content["results"].([]any)
+	byName := make(map[string]map[string]any, len(results))
+	for _, raw := range results {
+		item := raw.(map[string]any)
+		byName[item["name"].(string)] = item
+	}
+	wantHolder := map[string]any{"project_root": otherRoot, "name": "web"}
+	for _, name := range []string{"web", "api"} {
+		if !reflect.DeepEqual(byName[name]["readiness_target_holder"], wantHolder) {
+			t.Fatalf("%s readiness_target_holder = %#v, want %#v", name, byName[name]["readiness_target_holder"], wantHolder)
+		}
+	}
+	for _, name := range []string{"incomplete", "remote", "matcher"} {
+		if _, present := byName[name]["readiness_target_holder"]; present {
+			t.Fatalf("%s unexpectedly carried readiness_target_holder: %#v", name, byName[name])
+		}
+	}
+}
+
 // checkOutputSchema checks the JSON Schema keywords used by hum's output
 // schemas, against JSON values (rather than Go struct representations).
 func checkOutputSchema(schema map[string]any, value any, path string) error {

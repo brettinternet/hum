@@ -569,6 +569,10 @@ func protocolProcess(process orchestrate.Process) protocol.Process {
 
 func mcpLaunchResult(definition Definition, shared orchestrate.Result) launchResult {
 	result := launchResult{Name: shared.Name, Outcome: shared.Outcome, BlockedBy: append([]string(nil), shared.BlockedBy...), ExistingState: shared.ExistingState, ChangedFields: append([]string(nil), shared.ChangedFields...), Guidance: shared.Guidance, RecentOutput: shared.RecentOutput, EnvironmentChanged: shared.EnvironmentChanged}
+	if shared.ReadinessTargetHolder != nil {
+		holder := *shared.ReadinessTargetHolder
+		result.ReadinessTargetHolder = &holder
+	}
 	if result.Name == "" {
 		result.Name = definition.Name
 	}

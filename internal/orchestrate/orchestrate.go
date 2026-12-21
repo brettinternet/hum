@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -156,7 +159,33 @@ type Result struct {
 	// EnvironmentChanged is an additive warning on a kept record; it never
 	// changes Outcome or gating.
 	EnvironmentChanged bool
+	// ReadinessTargetHolder is an additive observation naming a foreign Hum
+	// process group holding a ready local http/tcp readiness target's port.
+	ReadinessTargetHolder *ReadinessTargetHolder
 }
+
+// ReadinessTargetHolder identifies a Hum process group in another project (or
+// global scope) holding the TCP port of a ready local http/tcp readiness target.
+type ReadinessTargetHolder struct {
+	ProjectRoot string `json:"project_root"`
+	Name        string `json:"name"`
+}
+
+// PortHolder identifies one active Hum process group holding a TCP port.
+type PortHolder struct {
+	Scope string
+	Root  string
+	Name  string
+}
+
+// PortLookupResult is the adapter-neutral result of one TCP port lookup.
+type PortLookupResult struct {
+	Holders    []PortHolder
+	Incomplete bool
+}
+
+// PortLookupFunc looks up active Hum process groups listening on one TCP port.
+type PortLookupFunc func(context.Context, uint16) (PortLookupResult, error)
 
 // Bounds for the output excerpt attached to a failed launch.
 const (
@@ -269,6 +298,9 @@ type UpOperations struct {
 	// RecentOutput, when set, attaches an output excerpt to failed launches
 	// before their progress event is emitted.
 	RecentOutput RecentOutputReader
+	// LookupPort, when set, checks distinct local http/tcp readiness target
+	// ports after up waits complete to identify foreign Hum holders.
+	LookupPort PortLookupFunc
 }
 
 // UpOptions controls one invocation of Up.
@@ -1621,6 +1653,10 @@ func OrchestrateUp(ctx context.Context, options UpOptions, ops UpOperations) ([]
 	}
 	workers.Wait()
 
+	if !options.NoWait && ops.LookupPort != nil {
+		attachForeignReadinessHolders(ctx, options.Root, filtered, results, ops.LookupPort)
+	}
+
 	if ops.List != nil && options.Names == nil {
 		processes, err := ops.List(ctx)
 		if err != nil {
@@ -1635,6 +1671,139 @@ func OrchestrateUp(ctx context.Context, options UpOptions, ops UpOperations) ([]
 
 func isZeroProcess(process Process) bool {
 	return process.Name == "" && process.Source == "" && process.Root == "" && process.Cwd == "" && process.PID == 0 && process.LaunchCursor == 0 && process.State == "" && len(process.Argv) == 0 && process.Readiness == nil
+}
+
+// LocalReadinessTargetPort extracts the TCP port from an http or tcp readiness
+// target whose host is localhost or a loopback IP address.
+func LocalReadinessTargetPort(method, target string) (uint16, bool) {
+	switch method {
+	case "http":
+		parsed, err := url.Parse(target)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return 0, false
+		}
+		if !isLocalhostOrLoopback(parsed.Hostname()) {
+			return 0, false
+		}
+		portText := parsed.Port()
+		if portText == "" {
+			if parsed.Scheme == "https" {
+				return 443, true
+			}
+			return 80, true
+		}
+		return parseTCPPort(portText)
+	case "tcp":
+		host, portText, err := net.SplitHostPort(target)
+		if err != nil || !isLocalhostOrLoopback(host) {
+			return 0, false
+		}
+		return parseTCPPort(portText)
+	default:
+		return 0, false
+	}
+}
+
+func isLocalhostOrLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseTCPPort(text string) (uint16, bool) {
+	if text == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(text, 10, 16)
+	if err != nil || value < 1 || value > 65535 {
+		return 0, false
+	}
+	return uint16(value), true
+}
+
+func sameProjectRoot(left, right string) bool {
+	if left == "" || right == "" {
+		return false
+	}
+	if left == right {
+		return true
+	}
+	return CanonicalCwd(left, "") == CanonicalCwd(right, "")
+}
+
+func foreignReadinessHolder(projectRoot string, lookup PortLookupResult) *ReadinessTargetHolder {
+	if lookup.Incomplete || len(lookup.Holders) == 0 {
+		return nil
+	}
+	var foreign *PortHolder
+	for index := range lookup.Holders {
+		holder := &lookup.Holders[index]
+		if holder.Scope != "global" && sameProjectRoot(projectRoot, holder.Root) {
+			return nil
+		}
+		if foreign == nil {
+			foreign = holder
+		}
+	}
+	if foreign == nil {
+		return nil
+	}
+	root := foreign.Root
+	if foreign.Scope == "global" {
+		root = ""
+	}
+	return &ReadinessTargetHolder{ProjectRoot: root, Name: foreign.Name}
+}
+
+func attachForeignReadinessHolders(ctx context.Context, projectRoot string, definitions []Definition, results []Result, lookupPort PortLookupFunc) {
+	targetsByPort := make(map[uint16][]int)
+	for index, result := range results {
+		if result.Error != nil || (result.Outcome != "started" && result.Outcome != "already_running") {
+			continue
+		}
+		if result.Process == nil || result.Process.Readiness == nil || result.Process.Readiness.State != ReadinessReady {
+			continue
+		}
+		method := result.Process.Readiness.Method
+		target := result.Process.Readiness.Target
+		if index < len(definitions) && definitions[index].Ready != nil {
+			if method == "" {
+				method = definitions[index].Ready.Method
+			}
+			if target == "" {
+				target = definitions[index].Ready.Target
+			}
+		}
+		port, ok := LocalReadinessTargetPort(method, target)
+		if !ok {
+			continue
+		}
+		targetsByPort[port] = append(targetsByPort[port], index)
+	}
+	if len(targetsByPort) == 0 {
+		return
+	}
+	ports := make([]uint16, 0, len(targetsByPort))
+	for port := range targetsByPort {
+		ports = append(ports, port)
+	}
+	slices.Sort(ports)
+	for _, port := range ports {
+		lookup, err := lookupPort(ctx, port)
+		if err != nil {
+			continue
+		}
+		holder := foreignReadinessHolder(projectRoot, lookup)
+		if holder == nil {
+			continue
+		}
+		for _, index := range targetsByPort[port] {
+			copied := *holder
+			results[index].ReadinessTargetHolder = &copied
+		}
+	}
 }
 
 // RestartPlan describes the deterministic restart order and internal
