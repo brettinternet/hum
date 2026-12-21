@@ -98,6 +98,13 @@ outcome is unchanged; omitted otherwise. See [design.md](design.md#definition-dr
 `next`. Entries never come from an earlier launch. Other outcomes, attached `up`, and failed reads
 omit the field.
 
+`readiness_target_holder`: `up` records for processes that reached `ready` through an `http` or
+`tcp` probe targeting `localhost` or a loopback address carry `{"project_root": "...", "name": "..."}`
+when a Hum process group in another project (or global scope, with empty `project_root`) holds that
+TCP port. Readiness, state, dependent launches, and exit code are unchanged. Omitted when the holder
+is in the same project, is not a Hum process, the target is not local, `--no-wait` was used, or the
+port inspection is incomplete.
+
 Values:
 
 | Field | Format |

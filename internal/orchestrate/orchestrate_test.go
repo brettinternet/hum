@@ -1443,3 +1443,91 @@ func TestOrderRestartTargets(t *testing.T) {
 		}
 	})
 }
+
+func TestOrchestrateUpReadinessTargetHolder(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "worktree-b")
+	otherRoot := filepath.Join(t.TempDir(), "worktree-a")
+	defs := []Definition{
+		{Name: "web", Source: "manifest", Cwd: root, Argv: []string{"web"}, Ready: &ReadinessConfig{Method: "tcp", Target: "127.0.0.1:18810"}},
+		{Name: "api", Source: "manifest", Cwd: root, Argv: []string{"api"}, Ready: &ReadinessConfig{Method: "http", Target: "http://localhost:18810/health"}},
+		{Name: "edge", Source: "manifest", Cwd: root, Argv: []string{"edge"}, Ready: &ReadinessConfig{Method: "http", Target: "https://localhost/ready"}},
+		{Name: "same", Source: "manifest", Cwd: root, Argv: []string{"same"}, Ready: &ReadinessConfig{Method: "tcp", Target: "[::1]:18811"}},
+		{Name: "incomplete", Source: "manifest", Cwd: root, Argv: []string{"incomplete"}, Ready: &ReadinessConfig{Method: "tcp", Target: "127.0.0.1:18812"}},
+		{Name: "remote", Source: "manifest", Cwd: root, Argv: []string{"remote"}, Ready: &ReadinessConfig{Method: "tcp", Target: "192.0.2.10:18813"}},
+		{Name: "matcher", Source: "manifest", Cwd: root, Argv: []string{"matcher"}, Ready: &ReadinessConfig{Method: "match", Match: "ready"}},
+		{Name: "slow", Source: "manifest", Cwd: root, Argv: []string{"slow"}, Ready: &ReadinessConfig{Method: "tcp", Target: "127.0.0.1:18814"}},
+		{Name: "lookup_err", Source: "manifest", Cwd: root, Argv: []string{"lookup_err"}, Ready: &ReadinessConfig{Method: "tcp", Target: "127.0.0.1:18815"}},
+	}
+
+	var mu sync.Mutex
+	lookedUp := make(map[uint16]int)
+	results, err := OrchestrateUp(context.Background(), UpOptions{Root: root, Definitions: defs}, UpOperations{
+		Start: func(_ context.Context, def Definition) (StartResult, error) {
+			proc := Process{
+				Name: def.Name, Source: def.Source, Root: root, Cwd: def.Cwd, Argv: def.Argv,
+				State: "running", PID: 100, LaunchCursor: 1,
+				Readiness: &Readiness{Method: def.Ready.Method, Target: def.Ready.Target, Match: def.Ready.Match, State: ReadinessStarting},
+			}
+			return StartResult{Result: ResultForProcess(def, proc, "started"), Process: proc, ObservedAt: time.Now()}, nil
+		},
+		Readiness: func(_ context.Context, def Definition, proc Process, outcome string, _ time.Duration) (Result, error) {
+			if def.Name == "slow" {
+				proc.Readiness = &Readiness{Method: def.Ready.Method, Target: def.Ready.Target, State: ReadinessTimedOut}
+				return ResultForProcess(def, proc, "timed_out"), nil
+			}
+			proc.Readiness = &Readiness{Method: def.Ready.Method, Target: def.Ready.Target, Match: def.Ready.Match, State: ReadinessReady}
+			return ResultForProcess(def, proc, outcome), nil
+		},
+		LookupPort: func(_ context.Context, port uint16) (PortLookupResult, error) {
+			mu.Lock()
+			lookedUp[port]++
+			mu.Unlock()
+			switch port {
+			case 18810:
+				return PortLookupResult{Holders: []PortHolder{{Scope: "project", Root: otherRoot, Name: "web"}}}, nil
+			case 443:
+				return PortLookupResult{Holders: []PortHolder{{Scope: "global", Root: "", Name: "edge-proxy"}}}, nil
+			case 18811:
+				return PortLookupResult{Holders: []PortHolder{{Scope: "project", Root: root, Name: "same"}}}, nil
+			case 18812:
+				return PortLookupResult{Holders: []PortHolder{{Scope: "project", Root: otherRoot, Name: "other"}}, Incomplete: true}, nil
+			case 18815:
+				return PortLookupResult{}, errors.New("lookup failed")
+			default:
+				return PortLookupResult{}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("OrchestrateUp: %v", err)
+	}
+
+	wantCounts := map[uint16]int{443: 1, 18810: 1, 18811: 1, 18812: 1, 18815: 1}
+	if !reflect.DeepEqual(lookedUp, wantCounts) {
+		t.Fatalf("looked up ports = %v, want %v", lookedUp, wantCounts)
+	}
+
+	byName := make(map[string]Result, len(results))
+	for _, res := range results {
+		byName[res.Name] = res
+	}
+	wantForeign := &ReadinessTargetHolder{ProjectRoot: otherRoot, Name: "web"}
+	if !reflect.DeepEqual(byName["web"].ReadinessTargetHolder, wantForeign) {
+		t.Fatalf("web holder = %#v, want %#v", byName["web"].ReadinessTargetHolder, wantForeign)
+	}
+	if !reflect.DeepEqual(byName["api"].ReadinessTargetHolder, wantForeign) {
+		t.Fatalf("api holder = %#v, want %#v", byName["api"].ReadinessTargetHolder, wantForeign)
+	}
+	wantGlobal := &ReadinessTargetHolder{ProjectRoot: "", Name: "edge-proxy"}
+	if !reflect.DeepEqual(byName["edge"].ReadinessTargetHolder, wantGlobal) {
+		t.Fatalf("edge holder = %#v, want %#v", byName["edge"].ReadinessTargetHolder, wantGlobal)
+	}
+	for _, absent := range []string{"same", "incomplete", "remote", "matcher", "slow", "lookup_err"} {
+		if byName[absent].ReadinessTargetHolder != nil {
+			t.Fatalf("%s unexpectedly got holder %#v", absent, byName[absent].ReadinessTargetHolder)
+		}
+	}
+	if byName["incomplete"].Outcome != "started" || byName["lookup_err"].Outcome != "started" {
+		t.Fatalf("incomplete/error lookup must not fail up: incomplete=%q lookup_err=%q", byName["incomplete"].Outcome, byName["lookup_err"].Outcome)
+	}
+}

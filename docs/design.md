@@ -213,6 +213,15 @@ Both modes are snapshots: a process or listener may change immediately afterward
 listeners means none were observed at that moment; it does not prove the service unreachable. `denied`,
 `partial`, and `unavailable` remain distinct from a successful empty result and carry a diagnostic.
 
+After `hum up` and MCP `up` finish waiting, they reuse the same `LookupPort` path and deadline once per
+distinct port for processes that reached `ready` through an `http` or `tcp` probe targeting `localhost`
+or a loopback address. When a Hum group in another project root or the global scope holds that port, the
+process result adds `readiness_target_holder: {"project_root": ..., "name": ...}` (empty `project_root`
+for global scope) and human `up` prints one stderr line naming the holder. Same-project holders, non-Hum
+holders, non-local targets, and incomplete inspections add no field and never fail `up`; readiness,
+dependent launches, and exit code remain unchanged because intentionally sharing a service across
+worktrees is legitimate.
+
 ### JSON output
 
 The public contract is [CLI JSON v1](cli-json-v1.md): every top-level object carries

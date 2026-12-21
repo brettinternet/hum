@@ -218,3 +218,159 @@ func TestStatusPorts(t *testing.T) {
 		t.Fatalf("stop listener launcher: code=%d err=%v stdout=%q stderr=%q", stopped.Code, stopped.Err, stopped.Stdout, stopped.Stderr)
 	}
 }
+
+func TestUpReportsForeignReadinessHolder(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("port lookup integration requires Unix process-group inspection")
+	}
+	t.Parallel()
+	hum := integrationHum(t)
+	fixture := integrationFixture(t)
+	runtime := lifecycleNewRuntime(t)
+	rootA, rootB := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+	for _, root := range []*string{&rootA, &rootB} {
+		if err := os.MkdirAll(filepath.Join(*root, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		canonical, err := filepath.EvalSymlinks(*root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*root = canonical
+	}
+	defer func() {
+		_ = testutil.Run(t, hum, runtime.cwd, runtime.env, "shutdown", "--stop-processes")
+	}()
+
+	startListener := func(root, name string) (string, int) {
+		t.Helper()
+		marker := filepath.Join(t.TempDir(), name+"-listener")
+		started := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", root, "run", name, "--detach", "--json", "--", fixture, "listen-parent", marker)
+		if started.Code != 0 || started.Err != nil || started.Stderr != "" {
+			t.Fatalf("start %s in %s: code=%d err=%v stdout=%q stderr=%q", name, root, started.Code, started.Err, started.Stdout, started.Stderr)
+		}
+		testutil.WaitForFile(t, marker, lifecycleTimeout)
+		fields, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts := strings.Split(strings.TrimSpace(string(fields)), "|")
+		if len(parts) != 2 {
+			t.Fatalf("listener marker = %q, want pid|endpoint", fields)
+		}
+		_, portText, err := net.SplitHostPort(parts[1])
+		if err != nil {
+			t.Fatalf("listener endpoint %q: %v", parts[1], err)
+		}
+		port, err := strconv.Atoi(portText)
+		if err != nil || port <= 0 {
+			t.Fatalf("listener port %q: %v", portText, err)
+		}
+		return parts[1], port
+	}
+
+	writeManifest := func(root, readyTarget string) {
+		t.Helper()
+		marker := filepath.Join(t.TempDir(), "b-web-listener")
+		manifest := "version: 1\nprocesses:\n  web:\n    argv: [" + strconv.Quote(fixture) + ", \"listen-parent\", " + strconv.Quote(marker) + "]\n    ready:\n      tcp: " + strconv.Quote(readyTarget) + "\n      timeout: 5s\n"
+		if err := os.WriteFile(filepath.Join(root, "hum.yaml"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type upJSONResult struct {
+		Name                  string `json:"name"`
+		Outcome               string `json:"outcome"`
+		State                 string `json:"state"`
+		Readiness             string `json:"readiness"`
+		ReadinessTargetHolder *struct {
+			ProjectRoot string `json:"project_root"`
+			Name        string `json:"name"`
+		} `json:"readiness_target_holder,omitempty"`
+	}
+
+	// (a) Root B's tcp probe is answered by a process in root A.
+	endpointA, _ := startListener(rootA, "web")
+	writeManifest(rootB, endpointA)
+
+	upJSON := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootB, "up", "--detach", "--json")
+	if upJSON.Code != 0 || upJSON.Err != nil || upJSON.Stderr != "" {
+		t.Fatalf("B up --json: code=%d err=%v stdout=%q stderr=%q", upJSON.Code, upJSON.Err, upJSON.Stdout, upJSON.Stderr)
+	}
+	var got upJSONResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(upJSON.Stdout)), &got); err != nil {
+		t.Fatalf("decode B up --json: %v (%q)", err, upJSON.Stdout)
+	}
+	if got.State != "running" || got.Readiness != "ready" || got.Outcome != "started" {
+		t.Fatalf("B up --json state/readiness/outcome = %+v, want running/ready/started", got)
+	}
+	if got.ReadinessTargetHolder == nil || got.ReadinessTargetHolder.ProjectRoot != rootA || got.ReadinessTargetHolder.Name != "web" {
+		t.Fatalf("B up --json readiness_target_holder = %#v, want {%q, \"web\"}", got.ReadinessTargetHolder, rootA)
+	}
+
+	// Human up prints one stderr line naming the holder, with unchanged exit code.
+	upHuman := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootB, "up", "--detach")
+	if upHuman.Code != 0 || upHuman.Err != nil {
+		t.Fatalf("B human up: code=%d err=%v stdout=%q stderr=%q", upHuman.Code, upHuman.Err, upHuman.Stdout, upHuman.Stderr)
+	}
+	wantLine := "hum up: web: ready, but " + endpointA + " is held by web in " + rootA
+	matches := 0
+	for _, line := range strings.Split(strings.TrimSpace(upHuman.Stderr), "\n") {
+		if line == wantLine {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("B human up stderr = %q, want exactly one line %q", upHuman.Stderr, wantLine)
+	}
+
+	// (b) With A stopped (and a non-Hum listener answering the probe), the field is absent.
+	if stopA := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootA, "stop", "web"); stopA.Code != 0 || stopA.Err != nil {
+		t.Fatalf("stop A web: code=%d err=%v stdout=%q stderr=%q", stopA.Code, stopA.Err, stopA.Stdout, stopA.Stderr)
+	}
+	if downB := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootB, "down"); downB.Code != 0 || downB.Err != nil {
+		t.Fatalf("down B: code=%d err=%v stdout=%q stderr=%q", downB.Code, downB.Err, downB.Stdout, downB.Stderr)
+	}
+	nonHum, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nonHum.Close()
+	writeManifest(rootB, nonHum.Addr().String())
+	upNoHolder := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootB, "up", "--detach", "--json")
+	if upNoHolder.Code != 0 || upNoHolder.Err != nil || upNoHolder.Stderr != "" {
+		t.Fatalf("B up without A: code=%d err=%v stdout=%q stderr=%q", upNoHolder.Code, upNoHolder.Err, upNoHolder.Stdout, upNoHolder.Stderr)
+	}
+	if strings.Contains(upNoHolder.Stdout, "readiness_target_holder") {
+		t.Fatalf("B up without A unexpectedly carried readiness_target_holder: %s", upNoHolder.Stdout)
+	}
+	var gotNoHolder upJSONResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(upNoHolder.Stdout)), &gotNoHolder); err != nil {
+		t.Fatal(err)
+	}
+	if gotNoHolder.State != "running" || gotNoHolder.Readiness != "ready" {
+		t.Fatalf("B up without A = %+v, want running/ready", gotNoHolder)
+	}
+	_ = nonHum.Close()
+
+	// (c) A probe answered by a process in the same project adds no field.
+	if downB := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootB, "down"); downB.Code != 0 || downB.Err != nil {
+		t.Fatalf("down B before same-project check: code=%d err=%v stdout=%q stderr=%q", downB.Code, downB.Err, downB.Stdout, downB.Stderr)
+	}
+	sameEndpoint, _ := startListener(rootB, "helper")
+	writeManifest(rootB, sameEndpoint)
+	upSame := testutil.Run(t, hum, runtime.cwd, runtime.env, "-C", rootB, "up", "--detach", "--json")
+	if upSame.Code != 0 || upSame.Err != nil || upSame.Stderr != "" {
+		t.Fatalf("B up with same-project holder: code=%d err=%v stdout=%q stderr=%q", upSame.Code, upSame.Err, upSame.Stdout, upSame.Stderr)
+	}
+	if strings.Contains(upSame.Stdout, "readiness_target_holder") {
+		t.Fatalf("same-project holder unexpectedly carried readiness_target_holder: %s", upSame.Stdout)
+	}
+	var gotSame upJSONResult
+	if err := json.Unmarshal([]byte(strings.TrimSpace(upSame.Stdout)), &gotSame); err != nil {
+		t.Fatal(err)
+	}
+	if gotSame.State != "running" || gotSame.Readiness != "ready" {
+		t.Fatalf("same-project up = %+v, want running/ready", gotSame)
+	}
+}

@@ -445,6 +445,11 @@ func manifestLaunchCommandWithStateMode(ctx context.Context, cmd *urfavecli.Comm
 				}
 			}
 		}
+		if !cmd.Bool("json") && progressWriter != nil {
+			if err := writeManifestReadinessTargetHolders(progressWriter, results); err != nil {
+				return err
+			}
+		}
 	}
 	if ordered && len(results) == 0 && len(manifest.defs) == 0 {
 		if noCandidateErr != nil {
@@ -803,6 +808,7 @@ type manifestUpScheduleOps struct {
 	get          func(context.Context, string, string) (orchestrate.Process, error)
 	isNotFound   func(error) bool
 	recentOutput orchestrate.RecentOutputReader
+	lookupPort   orchestrate.PortLookupFunc
 }
 
 func manifestUpSchedule(ctx context.Context, cmd *urfavecli.Command, client *daemon.Client, cwd string, manifest manifestState, names []string, timeoutOverride time.Duration, preserveRecovery, attached bool, progress *manifestProgressRenderer, launched *upLaunchRecorder) ([]manifestLaunchResult, error) {
@@ -828,6 +834,17 @@ func manifestUpSchedule(ctx context.Context, cmd *urfavecli.Command, client *dae
 			return cliOrchestrateProcess(process), err
 		},
 		isNotFound: isNotFound,
+		lookupPort: func(ctx context.Context, port uint16) (orchestrate.PortLookupResult, error) {
+			lookup, err := client.PortLookup(ctx, daemon.PortLookupRequest{Port: int(port)})
+			if err != nil {
+				return orchestrate.PortLookupResult{}, err
+			}
+			holders := make([]orchestrate.PortHolder, 0, len(lookup.Processes))
+			for _, process := range lookup.Processes {
+				holders = append(holders, orchestrate.PortHolder{Scope: process.Scope, Root: process.Root, Name: process.Name})
+			}
+			return orchestrate.PortLookupResult{Holders: holders, Incomplete: len(lookup.Incomplete) != 0}, nil
+		},
 	}
 	// Attached up already streams each declaration's output.
 	if !attached {
@@ -869,6 +886,7 @@ func manifestUpScheduleWithOps(ctx context.Context, cmd *urfavecli.Command, mani
 		Get:          ops.get,
 		IsNotFound:   ops.isNotFound,
 		RecentOutput: ops.recentOutput,
+		LookupPort:   ops.lookupPort,
 		OnProgress: func(event orchestrate.ProgressEvent) {
 			if progress == nil {
 				return

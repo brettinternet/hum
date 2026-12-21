@@ -120,7 +120,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		"checked_at": strType,
 	}, "ok", "checked_at")
 	processRequired := []string{"name", "session_id", "source", "scope", "tty", "cwd", "argv", "state", "launch_cursor", "followers", "restart", "relaunches", "stop_grace", "stop_grace_inherited"}
-	makeProcessSchema := func(warningsSchema map[string]any, withStatusObservation bool) map[string]any {
+	makeProcessSchema := func(warningsSchema map[string]any, withPorts, withProbe bool) map[string]any {
 		props := map[string]any{
 			"name": strType, "session_id": strType, "source": strType,
 			"scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}}, "project_root": strType,
@@ -140,27 +140,34 @@ func (s *Server) toolDefinitions() []toolDefinition {
 			"readiness":            readiness,
 			"warnings":             warningsSchema,
 		}
-		if withStatusObservation {
+		if withPorts {
 			props["ports"] = ports
+		}
+		if withProbe {
 			props["probe"] = probe
 		}
 		return outputObjectSchema(props, processRequired...)
 	}
-	process := makeProcessSchema(startupWarningsSchema, false)
-	statusProcess := makeProcessSchema(startupWarningsSchema, true)
+	process := makeProcessSchema(startupWarningsSchema, false, false)
+	statusProcess := makeProcessSchema(startupWarningsSchema, true, true)
 	toolError := outputObjectSchema(map[string]any{"code": strType, "message": strType, "details": map[string]any{}}, "code", "message")
 	outputEntry := outputObjectSchema(map[string]any{"cursor": intType, "stream": strType, "time": strType, "text": strType}, "cursor", "stream", "time", "text")
 	recentOutput := outputObjectSchema(map[string]any{"session_id": strType, "entries": map[string]any{"type": "array", "maxItems": orchestrate.RecentOutputEntries, "items": outputEntry}, "next": intType}, "session_id", "entries")
-	makeLaunchSchema := func(proc map[string]any, closed bool) map[string]any {
-		schema := outputObjectSchema(map[string]any{"name": strType, "outcome": strType, "process": proc, "error": toolError, "recent_output": recentOutput, "blocked_by": strArrayType, "existing_state": map[string]any{"type": "string", "enum": []string{"running", "stopped", "exited"}}, "changed_fields": strArrayType, "environment_changed": boolType, "guidance": strType}, "name", "outcome")
+	readinessTargetHolder := outputObjectSchema(map[string]any{"project_root": strType, "name": strType}, "project_root", "name")
+	makeLaunchSchema := func(proc map[string]any, closed, withHolder bool) map[string]any {
+		props := map[string]any{"name": strType, "outcome": strType, "process": proc, "error": toolError, "recent_output": recentOutput, "blocked_by": strArrayType, "existing_state": map[string]any{"type": "string", "enum": []string{"running", "stopped", "exited"}}, "changed_fields": strArrayType, "environment_changed": boolType, "guidance": strType}
+		if withHolder {
+			props["readiness_target_holder"] = readinessTargetHolder
+		}
+		schema := outputObjectSchema(props, "name", "outcome")
 		if closed {
 			schema["additionalProperties"] = false
 		}
 		return schema
 	}
-	launch := makeLaunchSchema(process, false)
+	launch := makeLaunchSchema(process, false, false)
 	upOutput := outputObjectSchema(map[string]any{
-		"results":  map[string]any{"type": "array", "items": makeLaunchSchema(makeProcessSchema(startupWarningsRefSchema, false), true)},
+		"results":  map[string]any{"type": "array", "items": makeLaunchSchema(makeProcessSchema(startupWarningsRefSchema, false, false), true, true)},
 		"warnings": startupWarningsRefSchema,
 	}, "results")
 	upOutput["$defs"] = map[string]any{"warning": startupWarning}
@@ -242,7 +249,7 @@ func (s *Server) toolDefinitions() []toolDefinition {
 		},
 		"oneOf": []any{refSchema("stop"), collectionResults(refSchema("stop"))},
 	}
-	portLookupProcess := makeProcessSchema(startupWarningsRefSchema, true)
+	portLookupProcess := makeProcessSchema(startupWarningsRefSchema, true, false)
 	incompletePortInspection := outputObjectSchema(map[string]any{
 		"name": strType, "scope": map[string]any{"type": "string", "enum": []string{protocol.ScopeProject, protocol.ScopeGlobal}},
 		"project_root": strType, "state": map[string]any{"type": "string", "enum": []string{"partial", "denied", "unavailable"}},
